@@ -68,7 +68,7 @@ async function close(container: ContainerView, measuredGrossG: number | null = n
 async function transferInput() {
   const state = await postal.getWorkspaceState();
   assert(state.departure);
-  return { ...id(), departureId: state.departure.id, expectedRevision: state.departure.revision,
+  return { ...id(), departureId: state.departure.id, expectedRevision: state.departure.revision, countedPlaces: state.containers.length,
     documentVersionIds: state.documents.filter(doc => doc.current).map(doc => doc.id) };
 }
 
@@ -90,6 +90,66 @@ async function print(service: PostalService, doc: DocumentSummary, outcome: Excl
   assert.equal(recorded.attempt.outcome, outcome);
   assert.deepEqual(get(await service.recordPrintResult(command)), recorded);
 }
+
+// Separate connections exercise the same IndexedDB transaction boundary as two tabs.
+const catalogDb = await openPostalDatabase('dispatch-catalog-verify');
+const otherDb = await openPostalDatabase('dispatch-catalog-verify');
+const catalogPostal = createPostalWorkspace(registry, plan, tare, demo, catalogDb).postal;
+const otherPostal = createPostalWorkspace(registry, plan, tare, demo, otherDb).postal;
+const initial = await catalogPostal.getWorkspaceState();
+const catalog = await catalogPostal.getCatalogs();
+assert(initial.departure && catalog.departureId === initial.departure.id);
+const pair = catalog.directions.find(item => item.containerDirection === '101761' && item.manifestDirection === '108970');
+assert(pair?.sourceRows.includes(4781));
+const opening = {
+  ...id(), departureId: catalog.departureId, expectedDepartureRevision: initial.departure.revision,
+  pair, contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: '  T-1  ',
+} as const;
+const bogus = await catalogPostal.createContainer({ ...opening, ...id(), pair: { ...pair, manifestDirection: '000000' } });
+assert(!bogus.ok && bogus.error.code === 'validation_error');
+const [openResult, parallel] = await Promise.all([
+  catalogPostal.createContainer(opening), otherPostal.createContainer({ ...opening, ...id() }),
+]);
+const opened = get(openResult).container;
+assert(!parallel.ok && parallel.error.code === 'stale_state');
+assert.equal(opened.tareNumber, 'T-1');
+assert.deepEqual(await otherPostal.createContainer(opening), openResult);
+const conflicting = await otherPostal.createContainer({ ...opening, sealNumber: 'different' });
+assert(!conflicting.ok && conflicting.error.code === 'command_id_conflict');
+const editing = { ...id(), containerSpi: opened.spi, expectedRevision: opened.revision, changes: { sealNumber: ' S-1 ' } };
+const updated = get(await catalogPostal.updateContainerDetails(editing)).container;
+assert.equal(updated.sealNumber, 'S-1');
+assert.equal(updated.tareNumber, 'T-1');
+assert.deepEqual(get(await otherPostal.updateContainerDetails(editing)).container, updated);
+const staleEdit = await otherPostal.updateContainerDetails({ ...editing, ...id() });
+assert(!staleEdit.ok && staleEdit.error.code === 'stale_state');
+
+const scanned = await catalogPostal.lookup('IN261116000001');
+assert(scanned.kind === 'found');
+const preview = await catalogPostal.evaluate({ shipment: scanned.shipment });
+const assigned = get(await catalogPostal.assign({ ...id(), shipment: scanned.shipment, pair, previewId: preview.previewId,
+  target: { kind: 'existing', containerSpi: updated.spi, expectedRevision: updated.revision },
+})).container;
+const closed = get(await catalogPostal.closeContainer({ ...id(), containerSpi: assigned.spi, expectedRevision: assigned.revision,
+  measuredGrossG: null, details: { ...assigned },
+})).container;
+const immutable = await otherPostal.updateContainerDetails({ ...editing, ...id(), expectedRevision: closed.revision });
+assert(!immutable.ok && immutable.error.code === 'incompatible_container');
+const reopenedCatalog = get(await catalogPostal.reopenContainer({
+  ...id(), containerSpi: assigned.spi, expectedRevision: closed.revision,
+})).container;
+const cleared = get(await catalogPostal.remove({ ...id(), spi: scanned.shipment.spi,
+  containerSpi: assigned.spi, expectedRevision: reopenedCatalog.revision })).container;
+const discard = { ...id(), containerSpi: cleared.spi, expectedRevision: cleared.revision };
+assert.equal(get(await catalogPostal.discardEmptyContainer(discard)).containerSpi, cleared.spi);
+assert.equal(get(await otherPostal.discardEmptyContainer(discard)).containerSpi, cleared.spi);
+assert.equal(await otherPostal.getContainerContents({ containerSpi: cleared.spi }), undefined);
+assert.equal(await otherPostal.getContainerContents({ containerSpi: 'wrong', snapshotId: closed.snapshotId }), undefined);
+const historicalContents = await otherPostal.getContainerContents({ containerSpi: cleared.spi, snapshotId: closed.snapshotId });
+assert.equal(historicalContents?.items[0]?.shipment.spi, scanned.shipment.spi);
+assert.equal(historicalContents?.items[0]?.membership.containerSpi, cleared.spi);
+catalogDb.close();
+otherDb.close();
 
 const heavy = await assign(postal, 'IN261116900005', 'box_standard');
 const returned = await assign(postal, 'IN261116000001', 'tray_standard');
@@ -152,7 +212,10 @@ await print(postal, manifest, 'confirmed');
 const beforeReconcile = await postal.transfer(await transferInput());
 assert(!beforeReconcile.ok && beforeReconcile.error.code === 'not_ready_to_transfer');
 const oldInput = await transferInput();
-get(await postal.confirmReconciliation(oldInput));
+const incorrectCount = await postal.confirmReconciliation({ ...oldInput, ...id(), countedPlaces: 1 });
+assert.deepEqual(incorrectCount, { ok: false, error: { code: 'count_mismatch', expectedPlaces: 2, countedPlaces: 1 } });
+assert.equal((await postal.getWorkspaceState()).departure?.reconciled, false);
+assert.equal(get(await postal.confirmReconciliation(oldInput)).countedPlaces, 2);
 assert((await postal.getWorkspaceState()).departure?.readyToTransfer);
 const late = get(await postal.startPrint({ ...id(), documentId: firstLabel.id })).attempt;
 
@@ -213,7 +276,7 @@ database.close();
 const restoredDb = await openPostalDatabase(databaseName);
 const { postal: restored } = createPostalWorkspace(registry, plan, tare, demo, restoredDb);
 for (const query of [
-  { containerSpi: box.spi }, { direction: '140984' }, { documentNumber: currentManifest.number },
+  { departureId: sent.snapshot.departureId }, { containerSpi: box.spi }, { direction: '140984' }, { documentNumber: currentManifest.number },
   { dateFrom: '2026-11-30', dateTo: '2026-11-30' }, { itemSpi: ' in261116000001 ' },
   { tareNumber: 'Т-01', sealNumber: 'П-01' },
 ]) {

@@ -87,7 +87,7 @@ export interface MockPostalOptions {
   tare?: Record<TareModel, Pick<ContainerView, 'containerType' | 'emptyTareG' | 'maxGrossG'>>;
 }
 
-export function createMockPostalService(options: MockPostalOptions = {}): PostalService {
+export function createMockPostalService(options: MockPostalOptions = {}): Omit<PostalService, 'getCatalogs' | 'getContainerContents' | 'createContainer' | 'updateContainerDetails'> {
   const catalogVersion = options.catalogVersion ?? 'demo-v1';
   const date = options.asOfDate ?? '2026-11-30';
   const time = date + 'T09:12:00Z';
@@ -510,7 +510,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       containers.delete(container.spi);
       departure.containerSpis = departure.containerSpis.filter(spi => spi !== container.spi);
       invalidateManifest();
-      return ok({ discardedContainerSpi: container.spi, departure: departureView() });
+      return ok({ containerSpi: container.spi, discardedContainerSpi: container.spi, departure: departureView() });
     }),
     closeContainer: c => command('closeContainer', c, () => {
       const result = containerFor(c.containerSpi, c.expectedRevision);
@@ -615,9 +615,12 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       const reasons = blockers().filter(reason => reason.code !== 'reconciliation_required');
       if (reasons.length) return fail({ code: 'not_ready_to_transfer', departureId: c.departureId, reasons });
       if (!sameIds(c.documentVersionIds, currentDocs().map(d => d.id))) return invalid('documentVersionIds');
+      const expectedPlaces = departure.containerSpis.length;
+      if (!Number.isSafeInteger(c.countedPlaces) || c.countedPlaces < 0) return invalid('countedPlaces');
+      if (c.countedPlaces !== expectedPlaces) return fail({ code: 'count_mismatch', expectedPlaces, countedPlaces: c.countedPlaces });
       departure.reconciled = true;
       reconciledIds = [...c.documentVersionIds];
-      return ok({ departure: departureView(), reconciledAt: time, documentVersionIds: [...reconciledIds] });
+      return ok({ departure: departureView(), reconciledAt: time, countedPlaces: c.countedPlaces, documentVersionIds: [...reconciledIds] });
     }),
     transfer: c => command('transfer', c, () => {
       if (departure.id !== c.departureId) return invalid('departureId');
@@ -638,7 +641,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
         const docs = departureDocuments(departure.id).map(d => d.summary);
         const snapshots = departure.containerSpis.map(spi => closures.get(spi)!);
         const hasContainerFilter = query.containerSpi || query.direction || query.itemSpi || query.tareNumber || query.sealNumber;
-        if (query.dateFrom && query.dateFrom > date || query.dateTo && query.dateTo < date ||
+        if (query.departureId && query.departureId !== departure.id || query.dateFrom && query.dateFrom > date || query.dateTo && query.dateTo < date ||
           query.documentNumber && !docs.some(d => d.number === query.documentNumber)) return [];
         if (hasContainerFilter && !snapshots.some(c =>
           (!query.containerSpi || c.spi === query.containerSpi) &&

@@ -6,6 +6,11 @@ import type {
   CloseContainerCommand,
   CloseContainerResult,
   CommandResult,
+  ContainerContents,
+  ContainerDetailsResult,
+  CreateContainerCommand,
+  PostalCatalogs,
+  UpdateContainerDetailsCommand,
   ConfirmReconciliationCommand,
   ContainerMutationResult,
   DiscardEmptyContainerCommand,
@@ -40,6 +45,10 @@ import type {
  * Сигнатуры одинаковы для мок-адаптера и боевой реализации поверх IndexedDB.
  */
 export interface PostalService {
+  getCatalogs(): Promise<PostalCatalogs>;
+  getContainerContents(query: { containerSpi: string; snapshotId?: string }): Promise<ContainerContents | undefined>;
+  createContainer(command: CreateContainerCommand): Promise<CommandResult<ContainerDetailsResult>>;
+  updateContainerDetails(command: UpdateContainerDetailsCommand): Promise<CommandResult<ContainerDetailsResult>>;
   getWorkspaceState(): Promise<WorkspaceState>;
   startDeparture(command: { commandId: string }): Promise<CommandResult<WorkspaceState>>;
   lookup(rawSpi: string): Promise<LookupResult>;

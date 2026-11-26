@@ -328,7 +328,7 @@ check(workspace.departure && workspace.blockingReasons.some(r => r.code === 'rec
 const transferOptions = {
   departureId: workspace.departure.id, expectedRevision: workspace.departure.revision, documentVersionIds: documentIds,
 };
-const reconciled = get(await service.confirmReconciliation({ ...id(), ...transferOptions }));
+const reconciled = get(await service.confirmReconciliation({ ...id(), ...transferOptions, countedPlaces: 2 }));
 check(reconciled.departure.readyToTransfer, 'Expected ready to transfer');
 get(await service.transfer({ ...id(), ...transferOptions }));
 const entry = (await service.searchArchive({ itemSpi: demoSpi.heavy, documentNumber: finalManifest.number, dateFrom: '2026-11-30' })).entries[0];

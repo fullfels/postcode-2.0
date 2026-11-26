@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/onest';
 import '@fontsource/ibm-plex-mono/400.css';
-import type { PostalService } from './contracts/PostalService';
+import type { PostalViewService } from './contracts/PostalService';
 import { loadPostalWorkspace } from '../infra/load-data.ts';
 import { SharedPostalAdapter } from './application/adapter.ts';
 import { AppShell } from './ui/app/AppShell';
@@ -38,7 +38,7 @@ const subscribe = (listener: () => void) => {
 };
 const getHash = () => window.location.hash;
 
-function App({ service }: { service: PostalService }) {
+function App({ service }: { service: PostalViewService }) {
   const [office, setOffice] = useState<string>();
   useEffect(() => {
     let active = true;
@@ -62,7 +62,7 @@ function App({ service }: { service: PostalService }) {
 }
 
 function ConnectedApp() {
-  const [service, setService] = useState<PostalService>();
+  const [service, setService] = useState<PostalViewService>();
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -71,7 +71,7 @@ function ConnectedApp() {
     void loadPostalWorkspace().then(workspace => {
       if (!active) { workspace.close(); return; }
       close = workspace.close;
-      setService(new SharedPostalAdapter(workspace.postal, workspace.inspectContainer));
+      setService(new SharedPostalAdapter(workspace.postal));
     }, () => {
       if (active) setError('Не удалось открыть рабочее место. Проверьте доступ к локальному хранилищу и повторите загрузку.');
     });

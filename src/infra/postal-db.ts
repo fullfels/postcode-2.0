@@ -1,5 +1,5 @@
 import type {
-  ClosedContainerSnapshot, CommandReceipt, ContainerView, DepartureSummary, DocumentRenderInput,
+  ClosedContainerSnapshot, CommandReceipt, ContainerContents, ContainerView, DepartureSummary, DocumentRenderInput,
   DocumentSummary, ManualPermissionGrounds, Membership, PrintAttempt, Shipment, TransferSnapshot,
 } from '../contracts/types.ts';
 
@@ -9,7 +9,7 @@ export interface StoredDeparture extends DepartureSummary {
   catalogVersion: string;
   sequence: number;
   run?: number;
-  reconciliation?: { revision: number; documentVersionIds: string[]; reconciledAt: string };
+  reconciliation?: { revision: number; documentVersionIds: string[]; reconciledAt: string; countedPlaces?: number };
 }
 
 export interface StoredManual {
@@ -42,7 +42,7 @@ interface Tables {
   manual: StoredManual;
   receipts: CommandReceipt;
   active: { scope: string; departureId: string };
-  closures: ClosedContainerSnapshot;
+  closures: ClosedContainerSnapshot & { items?: ContainerContents['items'] };
   documents: StoredDocument;
   pdfs: { documentId: string; bytes: Uint8Array };
   attempts: StoredPrintAttempt;

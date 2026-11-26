@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import bwip from 'bwip-js/generic';
 import { chromium, firefox, webkit } from 'playwright';
 import { verifyPdf } from './check-pdf.mjs';
 
@@ -462,6 +463,90 @@ async function testBrowser(name) {
       await page.reload();
       await scan(page, spis.returned);
       await see(page, /Отправление уже вложено/);
+      await assertHealthy(errors);
+    });
+    await test(15, async () => {
+      const { page, errors } = await fresh();
+      await hash(page, '#containers/new');
+      await page.getByLabel('Вид тары', { exact: true }).selectOption({ label: 'Коробка' });
+      await page.getByLabel('Модель тары', { exact: true }).selectOption({ label: 'Стандартная' });
+      await page.getByLabel('Направление ёмкости', { exact: true }).selectOption('101761');
+      await page.getByLabel('Направление накладной', { exact: true }).selectOption('108970');
+      await page.getByLabel('Вид вложения', { exact: true }).selectOption({ label: 'Заказные' });
+      await page.getByLabel(/Номер тары/).fill('TEST-TARE');
+      await button(page, 'Создать ёмкость');
+      await page.getByRole('heading', { name: 'Ёмкость ' + containerSpi(1) }).waitFor();
+      assert(await page.getByRole('button', { name: 'Закрыть ёмкость' }).isDisabled());
+      await see(page, 'TEST-TARE');
+      await button(page, 'Изменить реквизиты');
+      const edit = page.getByRole('dialog', { name: 'Реквизиты тары' });
+      await edit.getByLabel(/Номер пломбы/).fill('TEST-SEAL');
+      await button(edit, 'Сохранить реквизиты');
+      await see(page, 'Реквизиты сохранены');
+      await page.reload();
+      await see(page, 'TEST-SEAL');
+      await button(page, 'Убрать пустую ёмкость');
+      await button(page.getByRole('dialog', { name: 'Убрать пустую ёмкость?' }), 'Убрать пустую ёмкость');
+      await page.getByRole('heading', { name: 'Ёмкостей пока нет' }).waitFor();
+      await hash(page, '#processing');
+      await scan(page, spis.returned);
+      await button(page, 'Открыть новую ёмкость');
+      const assignment = page.getByRole('dialog', { name: 'Новая ёмкость' });
+      await assignment.getByLabel('Вид тары', { exact: true }).selectOption({ label: 'Коробка' });
+      await assignment.getByLabel('Модель тары', { exact: true }).selectOption({ label: 'Стандартная' });
+      await assignment.getByLabel(/Номер тары/).fill('ASSIGN-TARE');
+      await button(assignment, 'Создать и подтвердить вложение');
+      await see(page, /вложено в ёмкость/);
+      await openContainer(page, containerSpi(2));
+      await see(page, 'ASSIGN-TARE');
+      await see(page.getByRole('table', { name: 'Состав ёмкости' }), spis.returned);
+      await button(page, 'Изменить реквизиты');
+      await edit.getByLabel(/Номер тары/).fill('');
+      await edit.getByLabel(/Номер пломбы/).fill('ASSIGN-SEAL');
+      await button(edit, 'Сохранить реквизиты');
+      await see(page, 'ASSIGN-SEAL');
+      await see(page.getByRole('table', { name: 'Состав ёмкости' }), spis.returned);
+      assert.equal(await page.getByText('ASSIGN-TARE', { exact: true }).count(), 0);
+      await assertHealthy(errors);
+    });
+    if (name === 'chrome') await test(16, async () => {
+      const { page, errors } = await fresh();
+      const svg = bwip.toSVG({
+        bcid: 'code128', text: spis.outage, scale: 3, height: 24, paddingwidth: 15, backgroundcolor: 'FFFFFF',
+      });
+      await page.evaluate(svg => {
+        const state = { ended: false, requests: 0 };
+        window.postcodeCameraTest = state;
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+          state.requests++;
+          const image = new Image();
+          image.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+          await image.decode();
+          const canvas = document.createElement('canvas');
+          canvas.width = 760;
+          canvas.height = 360;
+          const ctx = canvas.getContext('2d');
+          const stream = canvas.captureStream(0);
+          const [track] = stream.getVideoTracks();
+          const timer = setInterval(() => {
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(image, 80, 100, 600, 150);
+            track.requestFrame();
+          }, 33);
+          const stop = track.stop.bind(track);
+          track.stop = () => { state.ended = true; clearInterval(timer); stop(); };
+          return stream;
+        } });
+      }, svg);
+      await button(page, 'Сканировать камерой');
+      await see(page, /Источник временно недоступен/);
+      const input = page.getByRole('textbox', { name: 'Штриховой идентификатор', exact: true });
+      assert.equal(await input.inputValue(), spis.outage);
+      await page.waitForFunction(() => document.activeElement?.id === 'spi');
+      assert.deepEqual(await page.evaluate(() => window.postcodeCameraTest), { ended: true, requests: 1 });
+      await input.press('Enter');
+      await checkRoute(page, '101761', '108970');
       await assertHealthy(errors);
     });
   } finally {

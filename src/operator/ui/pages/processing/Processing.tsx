@@ -1,8 +1,8 @@
 import { CameraScanner } from './CameraScanner';
-import { manualCatalog, type ManualRegistration } from '../../../contracts/ManualRegistration';
+import type { ManualRegistration } from '../../../contracts/ManualRegistration';
 import { AlertCircle, CheckCircle2, Camera, ScanBarcode, Search } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { ContainerDraft, Evaluation, Lookup, Operation, PostalService, Route, Shipment } from '../../../contracts/PostalService';
+import type { ContainerDraft, Evaluation, Lookup, Operation, PostalViewService, Route, Shipment } from '../../../contracts/PostalService';
 
 import { Drawer } from '../../components/Drawer';
 import { ContainerPicker } from '../../components/ContainerPicker';
@@ -18,7 +18,7 @@ const reasons = {
   source_unavailable: 'Источник временно недоступен. Повторите поиск того же ШИ.',
 };
 
-export function Processing({ service, active = true }: { service: PostalService; active?: boolean }) {
+export function Processing({ service, active = true }: { service: PostalViewService; active?: boolean }) {
   const scanner = useRef<HTMLInputElement>(null);
   const inputRevision = useRef(0);
   const [raw, setRaw] = useState('');
@@ -30,6 +30,8 @@ export function Processing({ service, active = true }: { service: PostalService;
   const [placed, setPlaced] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [manualCatalog, setManualCatalog] = useState<Awaited<ReturnType<PostalViewService['getManualCatalog']>>>();
+  const [manualCatalogError, setManualCatalogError] = useState(false);
   const [drawer, setDrawer] = useState<'containers' | 'edit' | 'manual' | 'create' | 'camera'>();
   const [filter, setFilter] = useState('');
   const [compatibleOnly, setCompatibleOnly] = useState(true);
@@ -112,6 +114,16 @@ export function Processing({ service, active = true }: { service: PostalService;
     });
   }
 
+  useEffect(() => {
+    if (drawer !== 'manual') return;
+    let active = true;
+    setManualCatalog(undefined);
+    setManualCatalogError(false);
+    const request = service.getManualCatalog();
+    void request.then(value => { if (active) setManualCatalog(value); }, () => { if (active) setManualCatalogError(true); });
+    return () => { active = false; };
+  }, [drawer, service]);
+
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -122,16 +134,17 @@ export function Processing({ service, active = true }: { service: PostalService;
         await evaluate({ ...shipment, postalIndex });
         setDrawer(undefined);
       } else {
-        const value = <K extends keyof typeof manualCatalog>(key: K) => {
-          const field = String(fields.get(key));
-          if (!Object.hasOwn(manualCatalog[key], field)) throw new Error('Выберите значение из списка.');
-          return field as keyof (typeof manualCatalog)[K];
+        if (!manualCatalog) return;
+        const value = <T extends string>(options: { code: T }[], key: string): T => {
+          const selected = options.find(option => option.code === fields.get(key));
+          if (!selected) throw new Error('Выберите значение из списка.');
+          return selected.code;
         };
         if (fields.get('confirmed') !== 'on') return;
         const input: ManualRegistration = {
-          spi: String(fields.get('spi')), origin: value('origin'), kind: value('kind'), category: value('category'),
-          weightG: Number(fields.get('weightG')), postalIndex, countryCode: value('countryCode'),
-          permissionGrounds: { operatorConfirmed: true, basisCode: value('basisCode') },
+          spi: String(fields.get('spi')), origin: value(manualCatalog.origin, 'origin'), kind: value(manualCatalog.kind, 'kind'), category: value(manualCatalog.category, 'category'),
+          weightG: Number(fields.get('weightG')), postalIndex, countryCode: value(manualCatalog.countryCode, 'countryCode'),
+          permissionGrounds: { operatorConfirmed: true, basisCode: value(manualCatalog.basisCode, 'basisCode') },
         };
         let result: Lookup;
         try {
@@ -305,19 +318,20 @@ export function Processing({ service, active = true }: { service: PostalService;
     {(drawer === 'edit' || drawer === 'manual') && <Drawer title={drawer === 'edit' ? 'Изменить реквизиты' : 'Ручная регистрация'} close={() => setDrawer(undefined)}>
       <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }}
         onInvalid={() => setError('Проверьте обязательные поля, целую массу и формат индекса.')} onSubmit={save}>
-        {drawer === 'manual' && <>
+        {drawer === 'manual' && !manualCatalog && <p role={manualCatalogError ? 'alert' : 'status'}>{manualCatalogError ? 'Не удалось загрузить справочники.' : 'Загрузка справочников…'}</p>}
+        {drawer === 'manual' && manualCatalog && <>
           <label className="form-field">ШИ отправления<input name="spi" required defaultValue={lookup?.status === 'not_found' ? lookup.spi : raw} pattern="(IN[0-9]{12}|[A-Z]{2}[0-9]{10}[A-Z]{2})" /></label>
-          <ManualSelect name="origin" label="Происхождение" initial="return" />
-          <ManualSelect name="kind" label="Вид" />
-          <ManualSelect name="category" label="Категория" />
+          <ManualSelect options={manualCatalog.origin} name="origin" label="Происхождение" initial="return" />
+          <ManualSelect options={manualCatalog.kind} name="kind" label="Вид" />
+          <ManualSelect options={manualCatalog.category} name="category" label="Категория" />
           <label className="form-field">Масса, г<input type="number" min="1" step="1" name="weightG" required /></label>
-          <ManualSelect name="countryCode" label="Код страны" initial="643" />
-          <ManualSelect name="basisCode" label="Основание допуска" />
+          <ManualSelect options={manualCatalog.countryCode} name="countryCode" label="Код страны" initial="643" />
+          <ManualSelect options={manualCatalog.basisCode} name="basisCode" label="Основание допуска" />
           <label className="check"><input type="checkbox" name="confirmed" required />Подтверждаю основание допуска</label>
         </>}
         <label className="form-field">Индекс назначения<input name="postalIndex" inputMode="numeric" pattern="[0-9]{6}" required defaultValue={shipment?.postalIndex} /></label>
         {error && <p role="alert" className="notice error">{error}</p>}
-        <footer><button type="button" onClick={() => setDrawer(undefined)}>Отмена</button><button className="primary" disabled={busy}>Сохранить</button></footer>
+        <footer><button type="button" onClick={() => setDrawer(undefined)}>Отмена</button><button className="primary" disabled={busy || (drawer === 'manual' && !manualCatalog)}>Сохранить</button></footer>
       </form>
     </Drawer>}
   </div>;
@@ -332,10 +346,12 @@ function RoutePair({ pair }: { pair: Route }) {
   </div>;
 }
 
-function ManualSelect({ name, label, initial = '' }: { name: keyof typeof manualCatalog; label: string; initial?: string }) {
-  const [value, setValue] = useState(initial);
+function ManualSelect({ name, label, options, initial = '' }: {
+  name: string; label: string; options: { code: string; label: string }[]; initial?: string;
+}) {
+  const [value, setValue] = useState(options.some(item => item.code === initial) ? initial : '');
   return <label className="form-field">{label}<select aria-label={label} required name={name} value={value} onChange={event => setValue(event.target.value)}>
     <option value="">Выберите значение</option>
-    {Object.entries(manualCatalog[name]).map(([code, title]) => <option key={code} value={code}>{title}</option>)}
+    {options.map(({ code, label: title }) => <option key={code} value={code}>{title}</option>)}
   </select></label>;
 }

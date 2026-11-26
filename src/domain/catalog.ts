@@ -1,4 +1,4 @@
-import type { ContainerView, ContentsType, DirectionPair, MailGroup, Origin, Shipment, TareModel } from '../contracts/index.ts';
+import type { ContainerView, ContentsType, DirectionPair, MailGroup, Origin, PostalCatalogs, Shipment, TareModel } from '../contracts/index.ts';
 
 export interface SourceVersion {
   file: string;
@@ -78,4 +78,31 @@ export function findDomesticRoutes(plan: PlanCatalog, shipment: Shipment): Direc
     pair.sourceRows.push(sourceRow);
   }
   return [...pairs.values()];
+}
+
+export const manualCatalog = {
+  origin: [{ code: 'return', label: 'Возвращаемое' }, { code: 'redirect', label: 'Досылаемое' }],
+  kind: [{ code: 'letter', label: 'Письмо' }, { code: 'banderol', label: 'Бандероль' }],
+  category: [{ code: 'declared_value', label: 'С объявленной ценностью' }],
+  countryCode: [{ code: '643', label: 'Россия · 643' }],
+  basisCode: [{ code: 'synthetic_demo_confirmation', label: 'Подтверждение оператора (демо)' }],
+} satisfies PostalCatalogs['manual'];
+
+export function officeDirections(plan: PlanCatalog, office: string): DirectionPair[] {
+  const pairs = new Map<string, DirectionPair>();
+  for (const rule of plan.rules) {
+    if (rule.office !== office || rule.classification !== 'domestic') continue;
+    const { containerDirection, manifestDirection, sourceRow } = rule;
+    const key = containerDirection + '/' + manifestDirection;
+    const pair = pairs.get(key);
+    if (pair) pair.sourceRows.push(sourceRow);
+    else pairs.set(key, { containerDirection, manifestDirection, sourceRows: [sourceRow] });
+  }
+  return [...pairs.values()];
+}
+
+export function allowedContents(tare: TareCatalog, model: TareModel): ContentsType[] {
+  const groups = tare.models[model]?.groups ?? [];
+  return [...new Set(groups.filter(group => model !== 'bag_standard_32kg' || group === 'EMS')
+    .map(group => tare.demoContentsTypeByGroup[group]))];
 }

@@ -29,14 +29,5 @@ export function createPostalWorkspace(
     return sourceRecord ? { kind: 'postal', result, sourceRecord } : { kind: 'postal', result };
   }
 
-  // The operator UI needs a read model for composition. Mutations use PostalService only.
-  const inspectContainer = (containerSpi: string, snapshotId?: string | null) => database.read(async tx => {
-    const [contents, snapshot] = await Promise.all([
-      tx.contents(containerSpi), snapshotId ? tx.get('closures', snapshotId) : undefined,
-    ]);
-    const shipments = contents.map(item => ({ ...item.sourceShipment, ...item.corrections, weightG: item.weightG }));
-    return { shipments, snapshot };
-  });
-
-  return { postal, search, registry, plan, tare, demo, demoSpi, inspectContainer, close: database.close };
+  return { postal, search, registry, plan, tare, demo, demoSpi, close: database.close };
 }

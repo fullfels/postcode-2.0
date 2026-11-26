@@ -1,11 +1,11 @@
 import type { PostalService } from '../contracts/postal-service.ts';
 import type {
-  ClosedContainerSnapshot, ContainerView, DocumentRenderInput, DocumentSummary, Membership,
+  ClosedContainerSnapshot, DirectionPair, ContainerView, DocumentRenderInput, DocumentSummary, Membership,
   TransferBlockingReason, TransferSnapshot, WorkspaceState,
 } from '../contracts/types.ts';
-import { normalizeSpi, recommendCapacity } from '../domain/assignment.ts';
-import type { TareCatalog } from '../domain/catalog.ts';
-import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredDocument } from '../infra/postal-db.ts';
+import { normalizeSpi, recommendCapacity, samePair } from '../domain/assignment.ts';
+import { allowedContents, type TareCatalog } from '../domain/catalog.ts';
+import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredDocument, StoredMembership } from '../infra/postal-db.ts';
 import { createDocumentOperations } from './document-operations.ts';
 import { fail, invalid, ok, stale, summary, transferred, type CommandRunner } from './postal-commands.ts';
 
@@ -16,12 +16,22 @@ export interface DepartureContext {
   scope: string;
   catalogVersion: string;
   tare: TareCatalog;
+  directions: DirectionPair[];
   renderPdf: ((input: DocumentRenderInput) => Promise<Uint8Array>) | undefined;
 }
 
 export function nextNumber(departure: StoredDeparture) {
   if (departure.sequence >= 9999) return;
   return departure.date.slice(2).replaceAll('-', '') + departure.office + String(++departure.sequence).padStart(4, '0');
+}
+
+export function compositionItem(stored: StoredMembership) {
+  const { departureId: _departure, sourceShipment, corrections, ...membership } = stored;
+  return { membership, shipment: { ...sourceShipment, ...corrections, weightG: membership.weightG } };
+}
+
+export function validNumbers({ tareNumber, sealNumber }: { tareNumber?: string | null; sealNumber?: string | null }) {
+  return [tareNumber, sealNumber].every(value => value == null || typeof value === 'string');
 }
 
 function sameIds(first: string[], second: string[]) {
@@ -39,6 +49,7 @@ export async function workspaceState(tx: PostalRead, departure: StoredDeparture)
   const blockingReasons: TransferBlockingReason[] = [];
   const reconciliation = departure.reconciliation;
   const reconciled = Boolean(reconciliation && reconciliation.revision === departure.revision &&
+    (reconciliation.countedPlaces ?? containers.length) === containers.length &&
     sameIds(reconciliation.documentVersionIds, current.map(doc => doc.id)));
 
   if (departure.status === 'active') {
@@ -105,7 +116,7 @@ async function reserve(tx: PostalWrite, departure: StoredDeparture, input: Docum
 
 async function closureSnapshots(tx: PostalRead, containers: ContainerView[]) {
   const snapshots = await Promise.all(containers.map(container => container.snapshotId ? tx.get('closures', container.snapshotId) : undefined));
-  return snapshots.every(item => item !== undefined) ? snapshots : undefined;
+  return snapshots.every(item => item !== undefined) ? snapshots.map(({ items: _items, ...snapshot }) => snapshot) : undefined;
 }
 
 function removeMember(container: ContainerView, member: Membership) {
@@ -114,7 +125,7 @@ function removeMember(container: ContainerView, member: Membership) {
     calculatedGrossG: container.calculatedGrossG - member.weightG };
 }
 
-type Operations = Pick<PostalService, 'startDeparture' | 'remove' | 'move' | 'discardEmptyContainer' |
+type Operations = Pick<PostalService, 'startDeparture' | 'createContainer' | 'updateContainerDetails' | 'getContainerContents' | 'remove' | 'move' | 'discardEmptyContainer' |
   'closeContainer' | 'reopenContainer' | 'ensureManifest' | 'generatePdf' | 'getPdf' | 'startPrint' |
   'recordPrintResult' | 'confirmReconciliation' | 'transfer' | 'searchArchive'>;
 
@@ -147,6 +158,68 @@ export function createDepartureOperations(context: DepartureContext): Operations
 
   return {
     ...createDocumentOperations(context, workspaceState),
+    createContainer: input => command('createContainer', input, async tx => {
+      const checked = await checkedDeparture(tx, input.departureId, input.expectedDepartureRevision);
+      if (!checked.ok) return checked;
+      const departure = checked.data;
+      if (!context.directions.some(pair => samePair(pair, input.pair))) return invalid('pair');
+      const { tareModel, containerType, contentsType } = input;
+      const model = Object.hasOwn(tare.models, tareModel) ? tare.models[tareModel] : undefined;
+      if (!model || model.containerType !== containerType || !allowedContents(tare, tareModel).includes(contentsType)) {
+        return invalid('tareModel', 'contentsType');
+      }
+      if (!validNumbers(input)) return invalid('tareNumber', 'sealNumber');
+      const spi = nextNumber(departure);
+      if (!spi) return invalid('containerSpi');
+      const container: ContainerView = {
+        spi, departureId: departure.id, office: departure.office, revision: 0, status: 'open',
+        containerDirection: input.pair.containerDirection, manifestDirection: input.pair.manifestDirection,
+        contentsType, containerType, tareModel, emptyTareG: model.emptyTareG, maxGrossG: model.maxGrossG,
+        calculatedGrossG: model.emptyTareG, measuredGrossG: null, snapshotId: null, itemCount: 0, itemSpis: [],
+        tareNumber: input.tareNumber?.trim() || null, sealNumber: input.sealNumber?.trim() || null,
+      };
+      departure.containerSpis.push(spi);
+      await invalidateManifest(tx, departure);
+      await tx.add('containers', container);
+      await tx.put('departures', departure);
+      return ok({ container, departure: summary(departure) });
+    }),
+    updateContainerDetails: input => command('updateContainerDetails', input, async tx => {
+      const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
+      if (!checked.ok) return checked;
+      const { container, departure } = checked.data;
+      if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
+      const { changes } = input;
+      if (!changes || Object.keys(changes).some(key => key !== 'tareNumber' && key !== 'sealNumber') || !validNumbers(changes)) {
+        return invalid('changes');
+      }
+      if (changes.tareNumber !== undefined) container.tareNumber = changes.tareNumber?.trim() || null;
+      if (changes.sealNumber !== undefined) container.sealNumber = changes.sealNumber?.trim() || null;
+      container.revision++;
+      await invalidateManifest(tx, departure);
+      await tx.put('containers', container);
+      await tx.put('departures', departure);
+      return ok({ container, departure: summary(departure) });
+    }),
+    getContainerContents: ({ containerSpi, snapshotId }) => db.read(async tx => {
+      if (snapshotId !== undefined) {
+        const stored = await tx.get('closures', snapshotId);
+        if (stored?.spi !== containerSpi) return;
+        const { items, ...container } = stored;
+        const departure = await tx.get('departures', container.departureId);
+        // Earlier closures only stored item IDs. Recover records still in the same closure.
+        const current = items === undefined && await tx.get('containers', containerSpi);
+        const recovered = current && current.snapshotId === snapshotId
+          ? (await tx.contents(containerSpi)).map(compositionItem) : [];
+        return { container, items: items ?? recovered, transferred: departure?.status === 'transferred' };
+      }
+      const container = await tx.get('containers', containerSpi);
+      if (!container) return;
+      const [memberships, departure] = await Promise.all([
+        tx.contents(containerSpi), tx.get('departures', container.departureId),
+      ]);
+      return { container, items: memberships.map(compositionItem), transferred: departure?.status === 'transferred' };
+    }),
     startDeparture: input => command('startDeparture', input, async tx => {
       const last = await currentDeparture(tx);
       if (last.status !== 'transferred') return invalid('activeDeparture');
@@ -212,20 +285,25 @@ export function createDepartureOperations(context: DepartureContext): Operations
       await tx.put('departures', departure);
       return ok({ membership, sourceContainer, targetContainer, departure: summary(departure) });
     }),
-    discardEmptyContainer: input => command('discardEmptyContainer', input, async tx => {
-      const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
-      if (!checked.ok) return checked;
-      const { container, departure } = checked.data;
-      const contents = await tx.contents(container.spi);
-      if (container.status !== 'open' || container.itemCount || contents.length) {
-        return fail({ code: 'container_not_empty', containerSpi: container.spi, itemCount: contents.length });
-      }
-      await tx.remove('containers', container.spi);
-      departure.containerSpis = departure.containerSpis.filter(spi => spi !== container.spi);
-      await invalidateManifest(tx, departure);
-      await tx.put('departures', departure);
-      return ok({ discardedContainerSpi: container.spi, departure: summary(departure) });
-    }),
+    async discardEmptyContainer(input) {
+      const result = await command('discardEmptyContainer', input, async tx => {
+        const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
+        if (!checked.ok) return checked;
+        const { container, departure } = checked.data;
+        const contents = await tx.contents(container.spi);
+        if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
+        if (container.itemCount || contents.length) {
+          return fail({ code: 'container_not_empty', containerSpi: container.spi, itemCount: contents.length });
+        }
+        await tx.remove('containers', container.spi);
+        departure.containerSpis = departure.containerSpis.filter(spi => spi !== container.spi);
+        await invalidateManifest(tx, departure);
+        await tx.put('departures', departure);
+        return ok({ containerSpi: container.spi, discardedContainerSpi: container.spi, departure: summary(departure) });
+      });
+      // Before Phase 06, stored receipts used only discardedContainerSpi.
+      return result.ok ? ok({ ...result.data, containerSpi: result.data.containerSpi ?? result.data.discardedContainerSpi }) : result;
+    },
     closeContainer: input => command('closeContainer', input, async tx => {
       const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
       if (!checked.ok) return checked;
@@ -253,7 +331,7 @@ export function createDepartureOperations(context: DepartureContext): Operations
       };
       const versions = await tx.forDeparture('documents', departure.id);
       const label = plannedDocument('label', departure, closed.spi, closed.spi, snapshotId, versions);
-      await tx.add('closures', snapshot);
+      await tx.add('closures', { ...snapshot, items: (await tx.contents(container.spi)).map(compositionItem) });
       await tx.put('containers', closed);
       await invalidateManifest(tx, departure);
       await reserve(tx, departure, { kind: 'label', document: label, container: snapshot });
@@ -305,11 +383,15 @@ export function createDepartureOperations(context: DepartureContext): Operations
       if (reasons.length) return fail({ code: 'not_ready_to_transfer', departureId: departure.id, reasons });
       const ids = state.documents.filter(doc => doc.current).map(doc => doc.id);
       if (!sameIds(ids, input.documentVersionIds)) return invalid('documentVersionIds');
+      const { countedPlaces } = input;
+      if (!Number.isSafeInteger(countedPlaces) || countedPlaces < 0) return invalid('countedPlaces');
+      const expectedPlaces = state.containers.length;
+      if (countedPlaces !== expectedPlaces) return fail({ code: 'count_mismatch', expectedPlaces, countedPlaces });
       const reconciledAt = new Date().toISOString();
-      departure.reconciliation = { revision: departure.revision, documentVersionIds: ids, reconciledAt };
+      departure.reconciliation = { revision: departure.revision, documentVersionIds: ids, reconciledAt, countedPlaces };
       departure.reconciled = true;
       await tx.put('departures', departure);
-      return ok({ departure: { ...summary(departure), readyToTransfer: true }, reconciledAt, documentVersionIds: ids });
+      return ok({ departure: { ...summary(departure), readyToTransfer: true }, countedPlaces, reconciledAt, documentVersionIds: ids });
     }),
     transfer: input => command('transfer', input, async tx => {
       const checked = await checkedDeparture(tx, input.departureId, input.expectedRevision);
@@ -339,11 +421,16 @@ export function createDepartureOperations(context: DepartureContext): Operations
       const entries: Awaited<ReturnType<PostalService['searchArchive']>>['entries'] = [];
       const transfers = (await tx.all('transfers')).toSorted((a, b) => b.snapshot.transferredAt.localeCompare(a.snapshot.transferredAt));
       for (const transfer of transfers) {
+        if (query.departureId && query.departureId !== transfer.departureId) continue;
         const departure = await tx.get('departures', transfer.departureId);
         if (!departure || !departure.date ||
             (query.dateFrom && query.dateFrom > departure.date) || (query.dateTo && query.dateTo < departure.date)) continue;
         const containers = (await Promise.all(transfer.closureIds.map(id => tx.get('closures', id))))
-          .filter(item => item !== undefined);
+          .flatMap(item => {
+            if (!item) return [];
+            const { items: _items, ...snapshot } = item;
+            return [snapshot];
+          });
         const docs = await tx.forDeparture('documents', departure.id);
         const matchingDocs = query.documentNumber ? docs.filter(item => item.summary.number === query.documentNumber) : docs;
         if (query.documentNumber && !matchingDocs.length) continue;

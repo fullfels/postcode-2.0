@@ -138,7 +138,7 @@ export function Dispatch({ service, workspace, model, onWorkspace }: {
       return;
     }
     void perform(() => service.confirmReconciliation({
-      commandId: crypto.randomUUID(), departureId: departure.id, expectedRevision: departure.revision,
+      commandId: crypto.randomUUID(), departureId: departure.id, expectedRevision: departure.revision, countedPlaces: counted,
       documentVersionIds: current.map(doc => doc.id),
     }), 'Сверка с водителем подтверждена');
   }

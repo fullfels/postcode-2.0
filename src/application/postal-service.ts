@@ -2,14 +2,14 @@ import type { PostalService } from '../contracts/postal-service.ts';
 import type {
   AssignCommand, AssignResult, CommandResult, ContainerView, DepartureSummary, DirectionPair,
   DocumentRenderInput, EligibilityResult, EvaluateInput, EvaluateResult, Membership, SaveManualCommand,
-  SaveManualResult, Shipment, ShipmentField,
+  SaveManualResult, Shipment, ShipmentField, TareModel, PostalCatalogs,
 } from '../contracts/types.ts';
 import { allowsGroup, checkEligibility, normalizeSpi, recommendCapacity, samePair, validDate, validSpi } from '../domain/assignment.ts';
-import { findDomesticRoutes, type PlanCatalog, type TareCatalog } from '../domain/catalog.ts';
+import { allowedContents, findDomesticRoutes, manualCatalog, officeDirections, type PlanCatalog, type TareCatalog } from '../domain/catalog.ts';
 import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredManual } from '../infra/postal-db.ts';
 import { isCategory, isShipmentKind, isTransport, type DemoCatalog, type RegistrySource } from './registry-source.ts';
 
-import { createDepartureOperations, invalidateManifest, nextNumber, workspaceState } from './departure-operations.ts';
+import { createDepartureOperations, invalidateManifest, nextNumber, validNumbers, workspaceState } from './departure-operations.ts';
 import { fail, fingerprint, invalid, ok, readReceipt, stale, summary, transferred, type Command } from './postal-commands.ts';
 
 const immutableFields = [
@@ -23,6 +23,19 @@ export function createPostalService(
   if (!validDate(demo.asOfDate)) throw new Error('Неверная дата сверки демонабора');
   const asOfDate = demo.asOfDate;
   const catalogVersion = [plan.source.version, tare.source.version, demo.version].join('+');
+  const directions = officeDirections(plan, demo.office);
+  const catalog: Omit<PostalCatalogs, 'departureId'> = {
+    version: catalogVersion, directions, manual: manualCatalog,
+    tareModels: (Object.keys(tare.models) as TareModel[]).map(tareModel => ({
+      tareModel, containerType: tare.models[tareModel].containerType,
+      emptyTareG: tare.models[tareModel].emptyTareG, maxGrossG: tare.models[tareModel].maxGrossG,
+      contentsTypes: allowedContents(tare, tareModel), requiresTareNumber: false, requiresSealNumber: false,
+    })),
+    ranks: [{ code: 'none', label: 'Без разряда' }, { code: 'government', label: 'Правительственное' },
+      { code: 'military', label: 'Воинское' }, { code: 'service', label: 'Служебное' }, { code: 'judicial', label: 'Судебное' }],
+    transport: [{ code: 'ground', label: 'Наземный' }, { code: 'air', label: 'Воздушный' },
+      { code: 'combined', label: 'Комбинированный' }],
+  };
   const scope = 'departure-' + demo.office + '-' + asOfDate;
   const currentDeparture = async (tx: PostalRead): Promise<StoredDeparture> => {
     const active = await tx.get('active', scope);
@@ -201,6 +214,7 @@ export function createPostalService(
         }
         return invalid('target');
       }
+      if (!validNumbers(target)) return invalid('tareNumber', 'sealNumber');
       const spi = nextNumber(departure);
       if (!spi) return invalid('containerSpi');
       container = {
@@ -208,7 +222,7 @@ export function createPostalService(
         containerDirection: pair.containerDirection, manifestDirection: pair.manifestDirection,
         contentsType: option.contentsType, containerType: option.containerType, tareModel: option.tareModel,
         emptyTareG: option.emptyTareG, maxGrossG: option.maxGrossG, calculatedGrossG: option.emptyTareG,
-        tareNumber: null, sealNumber: null, snapshotId: null, measuredGrossG: null, itemSpis: [], itemCount: 0,
+        tareNumber: target.tareNumber?.trim() || null, sealNumber: target.sealNumber?.trim() || null, snapshotId: null, measuredGrossG: null, itemSpis: [], itemCount: 0,
       };
       gross = option.projectedGrossG;
       departure.containerSpis.push(spi);
@@ -234,9 +248,10 @@ export function createPostalService(
     return ok({ membership, container, departure: summary(departure) });
   }
 
-  const lifecycle = createDepartureOperations({ db, command, currentDeparture, scope, catalogVersion, tare, renderPdf });
+  const lifecycle = createDepartureOperations({ db, command, currentDeparture, scope, catalogVersion, tare, renderPdf, directions });
   return {
     ...lifecycle,
+    getCatalogs: () => db.read(async tx => structuredClone({ ...catalog, departureId: (await currentDeparture(tx)).id })),
     getWorkspaceState: () => db.read(async tx => workspaceState(tx, await currentDeparture(tx))),
     async lookup(rawSpi) {
       const spi = normalizeSpi(rawSpi);

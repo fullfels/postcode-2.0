@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { DocumentVersion } from '../../../contracts/Documents';
-import type { PostalService } from '../../../contracts/PostalService';
+import type { PostalViewService } from '../../../contracts/PostalService';
 
 const PdfCanvas = lazy(() => import('./PdfCanvas'));
 
@@ -10,7 +10,7 @@ export const titleOf = (document: DocumentVersion) => document.kind === 'label' 
 export const pdfUrl = (bytes: Uint8Array) => URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: 'application/pdf' }));
 
 export function DocumentPreview({ service, document, office, close, print, busy, backLabel = '‹ К комплекту документов', printLabel = 'Печать' }: {
-  service: PostalService; document: DocumentVersion; office?: string | undefined; close(): void; print(): void; busy: boolean; backLabel?: string | undefined; printLabel?: string | undefined;
+  service: PostalViewService; document: DocumentVersion; office?: string | undefined; close(): void; print(): void; busy: boolean; backLabel?: string | undefined; printLabel?: string | undefined;
 }) {
   const [url, setUrl] = useState('');
   const [failed, setFailed] = useState(false);
