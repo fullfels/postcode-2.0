@@ -1,0 +1,34 @@
+.departure-steps { list-style: none; margin: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.departure-steps li { position: relative; display: grid; justify-items: center; align-content: start; gap: 8px; text-align: center; color: var(--text-strong-secondary); }
+.departure-steps li:not(:last-child)::after { content: ""; position: absolute; top: 12px; left: calc(50% + 18px); right: calc(-50% + 10px); height: 1px; background: var(--border); }
+.departure-steps li[data-done="true"]::after { background: var(--success); }
+.departure-steps li > span { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--neutral-background); color: var(--neutral-text); }
+.departure-steps li[aria-current] > span { background: var(--primary); color: white; }
+.departure-steps li[data-done="true"] > span { background: var(--success-text); color: white; }
+.departure-steps li svg, .dispatch-blockers svg { width: 16px; height: 16px; }
+.dispatch-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 4fr); gap: 16px; }
+.dispatch-table h2 { padding: 12px 16px; }
+.dispatch-table h2, .dispatch-documents h2, .dispatch-actions h2 { font-size: 18px; line-height: 24px; }
+.dispatch-table table { min-width: 450px; }
+.split-line { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.dispatch-blockers { margin: 0; padding: 0; list-style: none; }
+.dispatch-blockers li { display: flex; gap: 8px; align-items: start; padding: 8px 0; }
+.dispatch-blockers li + li { border-top: 1px solid var(--border); }
+.dispatch-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.dispatch-actions form { gap: 6px; }
+.dispatch-actions label > input[type="number"] { max-width: 220px; }
+.dispatch-actions .check { padding: 4px 0; }
+.dispatch-actions form button { justify-self: start; }
+.archive-tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--border); }
+.archive-tabs a { padding: 8px 12px; border-bottom: 2px solid transparent; text-decoration: none; }
+.archive-tabs [aria-current] { border-color: var(--primary); font-weight: 600; }
+.archive-filters { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(144px, auto); align-items: end; }
+.archive-query { grid-column: span 2; }
+.archive-filters .actions { justify-content: start; grid-column: 4; grid-row: 1; }
+.archive-page > a, .dispatch-page > a { width: fit-content; }
+@media (max-width: 960px) {
+  .dispatch-grid { grid-template-columns: 1fr; }
+  .archive-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .archive-query { grid-column: auto; }
+  .archive-filters .actions { grid-column: auto; grid-row: auto; }
+}

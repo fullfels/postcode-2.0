@@ -1,0 +1,64 @@
+:root {
+  --blue-100: #F4F7FF;
+  --blue-200: #EAF0FF;
+  --blue-300: #D5E1FF;
+  --blue-400: #ADC5FF;
+  --blue-500: #769BFA;
+  --blue-600: #4877EB;
+  --blue-700: #2457D6;
+  --blue-800: #1E46B3;
+  --blue-900: #19388C;
+  --blue-1000: #142A69;
+
+  --primary: #2457D6;
+  --primary-hover: #1E46B3;
+  --primary-pressed: #19388C;
+
+  --background: #F4F6F9;
+  --surface: #FFFFFF;
+  --surface-subtle: #F8FAFC;
+
+  --border: #E0E5EB;
+  --border-strong: #CBD5E1;
+  --border-interactive: #64748B;
+
+  --text-primary: #192536;
+  --text-secondary: #64748B;
+  --text-strong-secondary: #475569;
+  --disabled: #94A3B8;
+
+  --success: #16865C;
+  --success-text: #146C43;
+  --success-background: #E6F5EE;
+
+  --warning: #C47D12;
+  --warning-text: #854D0E;
+  --warning-background: #FFF4DE;
+
+  --error: #DC3545;
+  --error-text: #B42332;
+  --error-background: #FDEBEC;
+
+  --information: #2457D6;
+  --information-background: #EAF0FF;
+
+  --neutral: #64748B;
+  --neutral-text: #475569;
+  --neutral-background: #F1F5F9;
+  --space-0: 0;
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-20: 20px;
+  --space-24: 24px;
+  --space-32: 32px;
+  --space-48: 48px;
+  --space-64: 64px;
+  --radius-control: 6px;
+  --radius-card: 8px;
+  --sidebar: 240px;
+  --header: 64px;
+  --font-body: 'Onest Variable', sans-serif;
+  --font-id: 'IBM Plex Mono', monospace;
+}

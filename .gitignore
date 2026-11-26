@@ -1,0 +1,16 @@
+node_modules/
+dist/
+playwright-report/
+test-results/
+
+/artifacts/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Local design references are retained outside the handoff branch.
+/design/
+._*
+/.playwright/
+/playwright/.auth/
