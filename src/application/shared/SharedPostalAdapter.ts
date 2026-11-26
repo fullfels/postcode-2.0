@@ -1,10 +1,10 @@
-import { validManual, type ManualRegistration } from '../../contracts/ManualRegistration';
+import type { ManualRegistration } from '../../contracts/ManualRegistration';
 import type { PostalService as SharedService } from '../../contracts/shared/postal-service';
 import type * as S from '../../contracts/shared/types';
 import type * as U from '../../contracts/PostalService';
 import type { DocumentResult, DocumentVersion, PrintAttempt } from '../../contracts/Documents';
 import type { ArchiveDetail, ArchiveQuery, ArchiveResults, Departure, DepartureResult } from '../../contracts/Dispatch';
-import { attempt, container, documents, models, shipment, snapshot, tares } from './projections';
+import { attempt, container, contents, documents, models, shipment, snapshot, tares } from './projections';
 
 type NewTare = Extract<S.CapacityOption, { kind: 'new_tare' }>;
 const same = (a: U.Route, b: U.Route) => a.containerDirection === b.containerDirection && a.manifestDirection === b.manifestDirection;
@@ -13,6 +13,7 @@ const errors = {
   capacity_exceeded: 'capacity_exceeded', measurement_out_of_range: 'measurement_out_of_range',
   departure_transferred: 'departure_transferred', not_eligible: 'invalid_fields', incompatible_container: 'incompatible',
   container_not_closed: 'invalid_fields', container_empty: 'empty_container', not_ready_to_transfer: 'invalid_fields',
+  count_mismatch: 'invalid_fields', container_not_empty: 'container_not_empty',
   document_not_found: 'invalid_fields', validation_error: 'invalid_fields',
 } satisfies Record<S.PostalServiceError['code'], U.ContainerError>;
 const docErrors = (error: S.PostalServiceError) => error.code === 'document_not_found' ? 'not_found' : error.code === 'stale_state' ? 'stale_state' : 'not_ready';
@@ -26,8 +27,7 @@ const eligibilityReasons = {
 } satisfies Record<Extract<S.EligibilityResult, { kind: 'blocked' }>['reasonCode'], string>;
 const done = <T>(value: T): { status: 'ok'; value: T } => ({ status: 'ok', value });
 
-export class SharedPostalAdapter implements U.PostalService {
-  readonly capabilities = { standaloneCreate: false, editOpenContainer: false };
+export class SharedPostalAdapter implements U.PostalViewService {
   private readonly shipments = new Map<string, S.Shipment>();
   private readonly options = new Map<string, { shipment: S.Shipment; pair: S.DirectionPair; newTares: NewTare[] }>();
   private latest?: { route: U.Route; tares: NewTare[]; group: string };
@@ -90,23 +90,26 @@ export class SharedPostalAdapter implements U.PostalService {
       candidates: state.containers.map(item => ({
         ...container(item, state.departure?.status === 'transferred'),
         compatible: existing.get(item.spi)?.expectedRevision === item.revision,
-        reason: existing.get(item.spi)?.expectedRevision === item.revision ? undefined : 'Ёмкость недоступна по результату подбора',
+        reason: existing.get(item.spi)?.expectedRevision === item.revision ? undefined :
+          item.calculatedGrossG + draft.weightG > item.maxGrossG ? 'Превышен предел брутто' : 'Ёмкость недоступна по результату подбора',
       })),
     };
   }
 
   async saveManual(input: ManualRegistration): Promise<U.Lookup> {
+    const intent = JSON.stringify(['saveManual', input]);
+    const pending = this.uncertain.get(intent) as S.SaveManualCommand | undefined;
     const { departure } = await this.read();
-    if (!validManual(input) || !departure?.office) throw new Error('Проверьте реквизиты и подтверждение допуска.');
+    if (!departure?.office && !pending) throw new Error('Проверьте реквизиты и подтверждение допуска.');
     const record: S.Shipment = {
       spi: input.spi.trim().toUpperCase(), origin: input.origin, source: 'manual_entry',
-      sourceRevision: 'manual', sourcePermission: 'allowed', office: departure.office, classification: 'domestic', kind: input.kind,
+      sourceRevision: 'manual', sourcePermission: 'allowed', office: pending?.shipment.office ?? departure!.office!, classification: 'domestic', kind: input.kind,
       category: input.category, group: 'PC', rank: 'none', transport: 'ground', weightG: input.weightG,
       destination: { postalIndex: input.postalIndex, countryCode: input.countryCode },
       syntheticFields: ['office', 'classification', 'group', 'rank', 'transport'],
     };
-    const result = await this.run('saveManual', { commandId: crypto.randomUUID(), spi: record.spi, shipment: record,
-      permissionGrounds: input.permissionGrounds } satisfies S.SaveManualCommand, call => this.core.saveManual(call));
+    const result = await this.run('saveManual', pending ?? { commandId: crypto.randomUUID(), spi: record.spi, shipment: record,
+      permissionGrounds: input.permissionGrounds } satisfies S.SaveManualCommand, call => this.core.saveManual(call), intent);
     if (!result.ok) {
       if (result.error.code === 'already_assigned') return { status: 'already_assigned', containerSpi: result.error.containerSpi };
       throw new Error('Ручная запись отклонена: ' + result.error.code);
@@ -121,8 +124,9 @@ export class SharedPostalAdapter implements U.PostalService {
     let target: S.AssignTarget;
     if (command.create) {
       const selected = preview.newTares.find(item => item.tareModel === command.create?.tareModelId);
-      if (!selected || command.create.tareNumber || command.create.sealNumber || !same(command.create.route, preview.pair)) return { status: 'invalid_fields' };
-      target = { kind: 'new', tareModel: selected.tareModel, containerType: selected.containerType, contentsType: selected.contentsType };
+      if (!selected || !same(command.create.route, preview.pair)) return { status: 'invalid_fields' };
+      target = { kind: 'new', tareModel: selected.tareModel, containerType: selected.containerType, contentsType: selected.contentsType,
+        tareNumber: command.create.tareNumber, sealNumber: command.create.sealNumber };
     } else target = { kind: 'existing', containerSpi: command.containerSpi, expectedRevision: command.revision };
     const result = await this.run('assign', { commandId: command.commandId, previewId: command.previewId,
       shipment: preview.shipment, pair: preview.pair, target }, call => this.core.assign(call));
@@ -133,12 +137,21 @@ export class SharedPostalAdapter implements U.PostalService {
     return { status: 'assigned', operation };
   }
 
-  async getContainerCatalog() {
-    const latest = this.latest;
+  async getManualCatalog() { return (await this.core.getCatalogs()).manual; }
+
+  async getContainerCatalog(context?: U.Route) {
+    const [catalog, state] = await Promise.all([this.core.getCatalogs(), this.read()]);
+    const departure = state.departure && state.departure.id === catalog.departureId
+      ? { id: state.departure.id, revision: state.departure.revision } : undefined;
+    const latest = context && this.latest && same(context, this.latest.route) ? this.latest : undefined;
+    const eligible = latest ? catalog.tareModels.filter(model => latest.tares.some(option => option.tareModel === model.tareModel)) : catalog.tareModels;
     return {
-      models: latest?.tares.map(option => ({ id: option.tareModel, tare: tares[option.containerType], model: models[option.tareModel],
-        emptyTareG: option.emptyTareG, limitG: option.maxGrossG })) ?? [],
-      routes: latest ? [latest.route] : [], contents: latest ? [latest.group] : [],
+      models: eligible.map(option => ({ id: option.tareModel, tare: tares[option.containerType], model: models[option.tareModel],
+        emptyTareG: option.emptyTareG, limitG: option.maxGrossG, contents: option.contentsTypes.map(code => contents[code]),
+        requiresTareNumber: option.requiresTareNumber, requiresSealNumber: option.requiresSealNumber })),
+      departure,
+      routes: latest ? [latest.route] : catalog.directions,
+      contents: latest ? [latest.group] : [...new Set(eligible.flatMap(option => option.contentsTypes.map(code => contents[code])))],
     };
   }
 
@@ -148,7 +161,7 @@ export class SharedPostalAdapter implements U.PostalService {
     return state.containers.map(item => container(item, state.departure?.status === 'transferred'));
   }
 
-  private detail(item: S.ContainerView | S.ClosedContainerSnapshot, transferred = false): U.ContainerDetail {
+  private fallbackDetail(item: S.ContainerView | S.ClosedContainerSnapshot, transferred = false): U.ContainerDetail {
     const records = item.itemSpis.flatMap(spi => {
       const known = this.shipments.get(spi);
       return known ? [shipment(known)] : [];
@@ -157,19 +170,28 @@ export class SharedPostalAdapter implements U.PostalService {
       snapshot: 'closedAt' in item ? snapshot(item) : undefined };
   }
 
+  private async readAfterMutation(place: S.ContainerView | S.ClosedContainerSnapshot) {
+    // The command has already committed. A failed follow-up read must not turn it into a retry.
+    return await this.getContainer(place.spi).catch(() => undefined) ?? this.fallbackDetail(place);
+  }
+
   async getContainer(spi: string) {
-    const state = await this.read();
-    const item = state.containers.find(entry => entry.spi === spi);
-    if (item) return this.detail(item, state.departure?.status === 'transferred');
-    const archive = await this.core.searchArchive({ containerSpi: spi });
-    const historic = archive.entries.flatMap(entry => entry.containers).find(entry => entry.spi === spi);
-    return historic && this.detail(historic, true);
+    const result = await this.core.getContainerContents({ containerSpi: spi });
+    if (!result) return;
+    const { container: place, items, transferred } = result;
+    const shipments = items.map(item => shipment(item.shipment));
+    const model = !transferred && 'status' in place && place.status === 'open'
+      ? (await this.core.getCatalogs()).tareModels.find(entry => entry.tareModel === place.tareModel)
+      : undefined;
+    return { container: container(place, transferred), shipments,
+      tareRequirements: model && { requiresTareNumber: model.requiresTareNumber, requiresSealNumber: model.requiresSealNumber },
+      snapshot: 'closedAt' in place ? { ...snapshot(place), shipments } : undefined };
   }
 
   async getTransferCandidates(spi: string, shipmentSpi: string) {
     const state = await this.read();
     const source = state.containers.find(item => item.spi === spi && item.status === 'open' && item.itemSpis.includes(shipmentSpi));
-    const detail = this.shipments.get(shipmentSpi);
+    const detail = (await this.core.getContainerContents({ containerSpi: spi }))?.items.find(item => item.shipment.spi === shipmentSpi)?.shipment;
     if (!source || !detail || state.departure?.status !== 'active') return [];
     const first = await this.core.evaluate({ shipment: detail });
     const pairs = first.routing.kind === 'single' ? [first.routing.pair] : first.routing.kind === 'choose' ? first.routing.pairs : [];
@@ -183,8 +205,45 @@ export class SharedPostalAdapter implements U.PostalService {
     }));
   }
 
+  private async createPayload(command: Extract<U.ContainerCommand, { type: 'create' }>): Promise<S.CreateContainerCommand | undefined> {
+    const { draft } = command;
+    const current = draft.departure ?? (await this.read()).departure;
+    const catalog = await this.core.getCatalogs();
+    const pair = catalog.directions.find(item => same(item, draft.route));
+    const model = catalog.tareModels.find(item => item.tareModel === draft.tareModelId);
+    const contentsType = model?.contentsTypes.find(code => contents[code] === draft.contents || (code === 'registered' && draft.contents === 'ПК'));
+    if (!current || !pair || !model || !contentsType) return;
+    return { commandId: command.commandId, departureId: current.id, expectedDepartureRevision: current.revision,
+      pair, tareModel: model.tareModel, containerType: model.containerType, contentsType,
+      tareNumber: draft.tareNumber, sealNumber: draft.sealNumber };
+  }
+
+  async discardEmptyContainer(command: { commandId: string; spi: string; revision: number }): Promise<{ status: 'ok' | U.ContainerError }> {
+    const result = await this.run('discardEmptyContainer', {
+      commandId: command.commandId, containerSpi: command.spi, expectedRevision: command.revision,
+    }, call => this.core.discardEmptyContainer(call), JSON.stringify(['discardEmptyContainer', command.spi]));
+    return { status: result.ok ? 'ok' : result.error.code === 'incompatible_container' ? 'closed' : errors[result.error.code] };
+  }
+
   async changeContainer(command: U.ContainerCommand): Promise<U.ContainerResult> {
-    if (command.type === 'create' || command.type === 'update') return { status: 'invalid_fields' };
+    if (command.type === 'create') {
+      const { departure: _departure, ...fields } = command.draft;
+      const intent = JSON.stringify(['createContainer', fields]);
+      const pending = this.uncertain.get(intent) as S.CreateContainerCommand | undefined;
+      const payload = pending ?? await this.createPayload(command);
+      if (!payload) return { status: 'invalid_fields' };
+      const result = await this.run('createContainer', payload, call => this.core.createContainer(call), intent);
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: errors[result.error.code] };
+    }
+    if (command.type === 'update') {
+      const result = await this.run('updateContainerDetails', {
+        commandId: command.commandId, containerSpi: command.spi, expectedRevision: command.revision,
+        changes: { tareNumber: command.tareNumber, sealNumber: command.sealNumber },
+      }, call => this.core.updateContainerDetails(call),
+      JSON.stringify(['updateContainerDetails', command.spi, command.tareNumber, command.sealNumber]));
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } :
+        { status: result.error.code === 'incompatible_container' ? 'closed' : errors[result.error.code] };
+    }
     const item = (await this.read()).containers.find(entry => entry.spi === command.spi);
     if (!item) return { status: 'stale_state' };
     const base = { commandId: command.commandId, containerSpi: command.spi, expectedRevision: command.revision };
@@ -193,17 +252,17 @@ export class SharedPostalAdapter implements U.PostalService {
         commandId: command.commandId, spi: command.shipmentSpi, sourceContainerSpi: command.spi,
         sourceExpectedRevision: command.revision, targetContainerSpi: command.target.spi, targetExpectedRevision: command.target.revision,
       }, call => this.core.move(call));
-      return result.ok ? { status: 'ok', detail: this.detail(result.data.sourceContainer), target: this.detail(result.data.targetContainer) } : { status: errors[result.error.code] };
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.sourceContainer), target: await this.readAfterMutation(result.data.targetContainer) } : { status: errors[result.error.code] };
     }
     if (command.type === 'close') {
       const result = await this.run('close', { ...base, measuredGrossG: command.measuredGrossG ?? null,
         details: { tareModel: item.tareModel, containerType: item.containerType, contentsType: item.contentsType,
           tareNumber: command.tareNumber ?? item.tareNumber, sealNumber: command.sealNumber ?? item.sealNumber } }, call => this.core.closeContainer(call));
-      return result.ok ? { status: 'ok', detail: this.detail(result.data.container) } : { status: errors[result.error.code] };
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: errors[result.error.code] };
     }
     const result = command.type === 'reopen' ? await this.run('reopen', base, call => this.core.reopenContainer(call)) :
       await this.run('remove', { ...base, spi: command.shipmentSpi }, call => this.core.remove(call));
-    return result.ok ? { status: 'ok', detail: this.detail(result.data.container) } : { status: errors[result.error.code] };
+    return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: errors[result.error.code] };
   }
 
   async getDocuments(extraSpi?: string) {
@@ -320,12 +379,14 @@ export class SharedPostalAdapter implements U.PostalService {
       const state = await this.read();
       const view = this.departure(state);
       if (view.token !== command.token || !state.departure) return { status: 'stale_state' };
-      if (method === 'confirmReconciliation' && command.countedPlaces !== view.totalPlaces) return { status: 'count_mismatch' };
       payload = { commandId: command.commandId, departureId: state.departure.id, expectedRevision: state.departure.revision,
         documentVersionIds: view.documents.map(item => item.id).sort() };
     }
     const result = method === 'transfer' ? await this.run(method, payload, call => this.core.transfer(call), intent) :
-      await this.run(method, payload, call => this.core.confirmReconciliation(call), intent);
+      await this.run(method, { ...payload, countedPlaces: command.countedPlaces! }, call => this.core.confirmReconciliation(call), intent);
+    if (!result.ok && result.error.code === 'count_mismatch') {
+      return { status: 'count_mismatch', expectedPlaces: result.error.expectedPlaces, countedPlaces: result.error.countedPlaces };
+    }
     return result.ok ? { status: 'ok', departure: await this.getDeparture() } : { status: this.departureError(result.error) };
   }
 
@@ -352,7 +413,7 @@ export class SharedPostalAdapter implements U.PostalService {
   }
 
   async getArchiveDetail(id: string): Promise<ArchiveDetail | undefined> {
-    const entry = (await this.core.searchArchive({})).entries.find(item => item.departure.id === id);
+    const entry = (await this.core.searchArchive({ departureId: id })).entries.find(item => item.departure.id === id);
     if (!entry?.departure.transferredAt) return;
     const versions = documents(entry.documents, entry.printAttempts);
     return {

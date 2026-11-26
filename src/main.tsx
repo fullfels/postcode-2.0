@@ -2,11 +2,11 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/onest';
 import '@fontsource/ibm-plex-mono/400.css';
-import type { PostalService } from './contracts/PostalService';
+import type { PostalService } from './contracts/shared';
+import type { PostalViewService } from './contracts/PostalService';
 import { createMockPostalService as createSharedMock } from './contracts/shared/mock-service';
 import { SharedPostalAdapter } from './application/shared/SharedPostalAdapter';
 import { renderSharedPdf } from './application/shared/projections';
-import { MockPostalService } from './application/MockPostalService';
 import { AppShell } from './ui/app/AppShell';
 import { Processing } from './ui/pages/processing/Processing';
 import { Containers } from './ui/pages/containers/Containers';
@@ -20,9 +20,13 @@ import './ui/styles/documents.css';
 import './ui/styles/dispatch-archive.css';
 
 const mode = new URLSearchParams(window.location.search).get('postal');
-const service: PostalService = mode === 'shared' || mode === 'shared-pdf-retry'
-  ? new SharedPostalAdapter(createSharedMock({ renderPdf: renderSharedPdf, failFirstPdf: mode === 'shared-pdf-retry' }))
-  : new MockPostalService();
+const fixture = import.meta.env.DEV && (mode === 'fixture-registry' || mode === 'fixture-two-places')
+  ? mode === 'fixture-registry' ? 'registry' : 'two-places'
+  : undefined;
+const postalService: PostalService = createSharedMock({
+  renderPdf: renderSharedPdf, failFirstPdf: import.meta.env.DEV && mode === 'shared-pdf-retry', fixture,
+});
+const service = new SharedPostalAdapter(postalService);
 window.addEventListener('focus', () => { void service.refreshWorkspace?.().catch(() => {}); });
 const hasUnsavedForm = () => !!document.querySelector('form[data-unsaved="true"]');
 const subscribe = (listener: () => void) => {
@@ -45,7 +49,7 @@ const subscribe = (listener: () => void) => {
 };
 const getHash = () => window.location.hash;
 
-function App({ service }: { service: PostalService }) {
+function App({ service }: { service: PostalViewService }) {
   const [office, setOffice] = useState<string>();
   useEffect(() => {
     let active = true;

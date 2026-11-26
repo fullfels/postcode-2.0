@@ -1,7 +1,7 @@
 import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DocumentError, DocumentSet, DocumentVersion, PrintAttempt } from '../../../contracts/Documents';
-import type { Container, PostalService } from '../../../contracts/PostalService';
+import type { Container, PostalViewService } from '../../../contracts/PostalService';
 import { Drawer } from '../../components/Drawer';
 import { DocumentPreview, pdfUrl, printLabels, titleOf } from './DocumentPreview';
 
@@ -37,7 +37,7 @@ function keepPopupPdf(popup: Window, bytes: Uint8Array) {
 }
 
 export function Documents({ service, scope, archiveId, archiveVersion, archiveParams, office }: {
-  service: PostalService; scope?: string; archiveId?: string; archiveVersion?: string; archiveParams?: string; office?: string;
+  service: PostalViewService; scope?: string; archiveId?: string; archiveVersion?: string; archiveParams?: string; office?: string;
 }) {
   const focusRevision = useWorkspaceFocus(service);
   const [documentOffice, setDocumentOffice] = useState<string>();

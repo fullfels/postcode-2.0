@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import type { PostalService } from '../../contracts/PostalService';
+import type { PostalViewService } from '../../contracts/PostalService';
 
-export function useWorkspaceFocus(service: PostalService) {
+export function useWorkspaceFocus(service: PostalViewService) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     if (!service.refreshWorkspace) return;

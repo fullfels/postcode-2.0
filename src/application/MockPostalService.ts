@@ -3,7 +3,7 @@ import { DispatchRegister } from './DispatchRegister';
 import type { DispatchOperations } from '../contracts/Dispatch';
 import { DocumentRegister } from './DocumentRegister';
 import type { DocumentOperations, PdfSource } from '../contracts/Documents';
-import type { Assignment, AssignmentResult, Container, ContainerCommand, ContainerDetail, ContainerDraft, ContainerResult, ContainerSnapshot, TareModel, ContainerError, Evaluation, Lookup, Operation, PostalService, Route, Shipment } from '../contracts/PostalService';
+import type { Assignment, AssignmentResult, Container, ContainerCommand, ContainerDetail, ContainerDraft, ContainerResult, ContainerSnapshot, TareModel, ContainerError, Evaluation, Lookup, Operation, PostalViewService, Route, Shipment } from '../contracts/PostalService';
 
 const route = (containerDirection: string, manifestDirection = '108970'): Route => ({ containerDirection, manifestDirection });
 const mainRoute = route('101761');
@@ -37,7 +37,7 @@ const reasons: Partial<Record<ContainerError, string>> = {
   capacity_exceeded: 'Превышен предел брутто',
 };
 
-export class MockPostalService implements PostalService {
+export class MockPostalService implements PostalViewService {
   private records = new Map<string, Shipment>([
     [letter.spi, letter],
     ['IN261116000004', { ...letter, spi: 'IN261116000004', origin: 'forwarding', kind: 'Бандероль', weightG: 135, postalIndex: '420000' }],
@@ -93,6 +93,16 @@ export class MockPostalService implements PostalService {
     }) : [];
   }
 
+  async getManualCatalog() {
+    const options = <T extends string>(values: Record<T, string>) =>
+      (Object.entries(values) as [T, string][]).map(([code, label]) => ({ code, label }));
+    return {
+      origin: options(manualCatalog.origin), kind: options(manualCatalog.kind),
+      category: options(manualCatalog.category), countryCode: options(manualCatalog.countryCode),
+      basisCode: options(manualCatalog.basisCode),
+    };
+  }
+
   async lookup(raw: string): Promise<Lookup> {
     const spi = normalize(raw);
     if (!valid(spi)) return { status: 'invalid_format', spi };
@@ -134,7 +144,7 @@ export class MockPostalService implements PostalService {
     if (!validManual(input)) throw new Error('Проверьте реквизиты и подтверждение допуска.');
     if (this.records.has(result.spi)) return this.lookup(result.spi);
     const record: Shipment = { ...letter, spi: result.spi, source: 'manual', weightG: input.weightG, postalIndex: input.postalIndex,
-      origin: input.origin === 'redirect' ? 'forwarding' : 'return', kind: manualCatalog.kind[input.kind], category: manualCatalog.category[input.category] };
+      origin: input.origin === 'redirect' ? 'forwarding' : 'return', kind: manualCatalog.kind[input.kind as keyof typeof manualCatalog.kind], category: manualCatalog.category[input.category as keyof typeof manualCatalog.category] };
     this.records.set(record.spi, record);
     return { status: 'found', shipment: { ...record } };
   }

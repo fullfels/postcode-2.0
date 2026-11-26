@@ -1,5 +1,12 @@
 import type {
   ArchiveQuery,
+  ContainerContents,
+  ContainerDetailsResult,
+  ContainerRevisionCommand,
+  CreateContainerCommand,
+  DiscardEmptyContainerResult,
+  PostalCatalogs,
+  UpdateContainerDetailsCommand,
   ArchiveSearchResult,
   AssignCommand,
   AssignResult,
@@ -38,6 +45,11 @@ import type {
  * Сигнатуры одинаковы для мок-адаптера и боевой реализации поверх IndexedDB.
  */
 export interface PostalService {
+  getCatalogs(): Promise<PostalCatalogs>;
+  getContainerContents(query: { containerSpi: string; snapshotId?: string }): Promise<ContainerContents | undefined>;
+  createContainer(command: CreateContainerCommand): Promise<CommandResult<ContainerDetailsResult>>;
+  discardEmptyContainer(command: ContainerRevisionCommand): Promise<CommandResult<DiscardEmptyContainerResult>>;
+  updateContainerDetails(command: UpdateContainerDetailsCommand): Promise<CommandResult<ContainerDetailsResult>>;
   getWorkspaceState(): Promise<WorkspaceState>;
   startDeparture(command: { commandId: string }): Promise<CommandResult<WorkspaceState>>;
   lookup(rawSpi: string): Promise<LookupResult>;

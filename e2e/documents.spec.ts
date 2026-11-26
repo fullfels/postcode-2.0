@@ -34,7 +34,7 @@ async function generate(page: Page, title: string) {
 }
 
 test('сквозной ярлык, предпросмотр, скачивание PDF и явное подтверждение печати', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-two-places');
   await assignAndClose(page, 'IN261116000001', box);
   await page.getByRole('link', { name: 'Ярлык и печать' }).click();
   const label = 'Ярлык ёмкости №1';
@@ -62,7 +62,7 @@ test('сквозной ярлык, предпросмотр, скачивани�
 });
 
 test('две ёмкости, накладная и повторный выпуск после переоткрытия', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-two-places');
   await assignAndClose(page, 'IN261116000001', box);
   await assignAndClose(page, 'IN261116000004', bag);
   await documents(page);
@@ -108,7 +108,7 @@ test('две ёмкости, накладная и повторный выпус
 
 test('блокировка окна, демонстрационный сбой и отмена не меняют версию PDF', async ({ page }, info) => {
   await page.addInitScript(() => { window.open = () => null; });
-  await page.goto('/');
+  await page.goto('/?postal=fixture-two-places');
   await assignAndClose(page, 'IN261116000001', box);
   await documents(page);
   const title = 'Ярлык ёмкости №1';

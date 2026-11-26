@@ -49,7 +49,7 @@ test('контрольные ШИ общего пакета и правка ма
   expect((await service.lookup('abc')).status).toBe('invalid_format');
 });
 
-test('переполнение, перенос и отказ неподдерживаемой записи', async () => {
+test('переполнение и перенос между совместимыми ёмкостями', async () => {
   const service = new SharedPostalAdapter(createMockPostalService());
   const heavy = await insert(service, 'IN261116900005');
   expect(heavy.grossG).toBe(9950);
@@ -62,8 +62,6 @@ test('переполнение, перенос и отказ неподдерж�
   expect((await service.changeContainer({ type: 'move', commandId: 'move', spi: light.spi, revision: light.revision,
     shipmentSpi: 'IN261116900006', target: { spi: target.spi, revision: target.revision } })).status).toBe('ok');
   expect(await service.lookup('IN261116900006')).toEqual({ status: 'already_assigned', containerSpi: target.spi });
-  expect((await service.changeContainer({ type: 'create', commandId: 'none', draft: { route: primary, contents: 'ПК', tareModelId: box } })).status).toBe('invalid_fields');
-  expect((await service.changeContainer({ type: 'update', commandId: 'none', spi: target.spi, revision: target.revision })).status).toBe('invalid_fields');
 });
 
 test('PDF рендерится через общий сервис, повтор сохраняет байты, архив связан с вывозом', async () => {

@@ -66,6 +66,9 @@ export interface ContainerCandidate extends Container {
 }
 
 export interface TareModel {
+  contents?: string[];
+  requiresTareNumber?: boolean;
+  requiresSealNumber?: boolean;
   id: string;
   tare: string;
   model: string;
@@ -74,6 +77,7 @@ export interface TareModel {
 }
 
 export interface ContainerDraft {
+  departure?: { id: string; revision: number };
   route: Route;
   contents: string;
   tareModelId: string;
@@ -96,6 +100,7 @@ export interface ContainerDetail {
   container: Container;
   shipments: Shipment[];
   unresolvedShipmentSpis?: string[];
+  tareRequirements?: Pick<TareModel, 'requiresTareNumber' | 'requiresSealNumber'>;
   snapshot?: ContainerSnapshot;
 }
 
@@ -107,7 +112,7 @@ export type Assignment = { commandId: string; previewId: string } & (
 export type ContainerError =
   | 'stale_state' | 'already_assigned' | 'capacity_exceeded' | 'incompatible'
   | 'command_id_conflict' | 'invalid_fields' | 'closed' | 'departure_transferred'
-  | 'empty_container' | 'measurement_out_of_range';
+  | 'empty_container' | 'container_not_empty' | 'measurement_out_of_range';
 
 export type AssignmentResult = { status: 'assigned'; operation: Operation } | { status: ContainerError };
 
@@ -128,14 +133,15 @@ export type ContainerResult =
       affected?: { labelContainerSpi: string; manifestDirection: string; reconciliationResetRequired: true } }
   | { status: ContainerError };
 
-export interface PostalService extends DocumentOperations, DispatchOperations {
-  readonly capabilities?: { standaloneCreate: boolean; editOpenContainer: boolean };
+export interface PostalViewService extends DocumentOperations, DispatchOperations {
   refreshWorkspace?(): Promise<void>;
   lookup(rawSpi: string): Promise<Lookup>;
   evaluate(shipment: Shipment, route?: Route): Promise<Evaluation>;
   saveManual(registration: ManualRegistration): Promise<Lookup>;
   assign(command: Assignment): Promise<AssignmentResult>;
-  getContainerCatalog(): Promise<{ models: TareModel[]; routes: Route[]; contents: string[] }>;
+  getContainerCatalog(context?: Route): Promise<{ models: TareModel[]; routes: Route[]; contents: string[]; departure?: { id: string; revision: number } }>;
+  getManualCatalog(): Promise<import('./shared/types').PostalCatalogs['manual']>;
+  discardEmptyContainer?(command: { commandId: string; spi: string; revision: number }): Promise<{ status: 'ok' | ContainerError }>;
   listContainers(): Promise<Container[]>;
   getContainer(spi: string): Promise<ContainerDetail | undefined>;
   getTransferCandidates(spi: string, shipmentSpi: string): Promise<ContainerCandidate[]>;

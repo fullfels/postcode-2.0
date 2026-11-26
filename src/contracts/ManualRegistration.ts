@@ -2,13 +2,13 @@ import type { MailCategory, ManualPermissionGrounds, Origin, ShipmentKind } from
 
 export interface ManualRegistration {
   spi: string;
-  origin: Extract<Origin, 'return' | 'redirect'>;
-  kind: Extract<ShipmentKind, 'letter' | 'banderol'>;
-  category: Extract<MailCategory, 'declared_value'>;
+  origin: Origin;
+  kind: ShipmentKind;
+  category: MailCategory;
   weightG: number;
   postalIndex: string;
-  countryCode: '643';
-  permissionGrounds: ManualPermissionGrounds & { basisCode: 'synthetic_demo_confirmation' };
+  countryCode: string;
+  permissionGrounds: ManualPermissionGrounds;
 }
 
 export const manualCatalog = {

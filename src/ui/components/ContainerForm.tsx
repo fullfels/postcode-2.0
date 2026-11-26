@@ -1,21 +1,21 @@
 import { useEffect, useState } from 'react';
-import type { ContainerDraft, PostalService, Route } from '../../contracts/PostalService';
+import type { ContainerDraft, PostalViewService, Route } from '../../contracts/PostalService';
 import { grams } from './ContainerPicker';
 
-export function ContainerForm({ service, fixedRoute, fixedContents, submit, cancel, busy, error, label = 'Создать ёмкость' }: {
-  service: PostalService; fixedRoute?: Route; fixedContents?: string; submit(draft: ContainerDraft, markSaved: () => void): void;
-  cancel(): void; busy: boolean; error: string; label?: string;
+export function ContainerForm({ service, fixedRoute, fixedContents, submit, cancel, busy, error, label = 'Создать ёмкость', refresh = 0 }: {
+  service: PostalViewService; fixedRoute?: Route; fixedContents?: string; submit(draft: ContainerDraft, markSaved: () => void): void;
+  cancel(): void; busy: boolean; error: string; label?: string; refresh?: number;
 }) {
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<PostalService['getContainerCatalog']>>>();
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<PostalViewService['getContainerCatalog']>>>();
   const [catalogError, setCatalogError] = useState(false);
   const [tare, setTare] = useState('');
   const [modelId, setModelId] = useState('');
   const [direction, setDirection] = useState('');
   useEffect(() => {
     let active = true;
-    void service.getContainerCatalog().then(value => { if (active) setCatalog(value); }, () => { if (active) setCatalogError(true); });
+    void service.getContainerCatalog(fixedRoute).then(value => { if (active) setCatalog(value); }, () => { if (active) setCatalogError(true); });
     return () => { active = false; };
-  }, [service]);
+  }, [service, fixedRoute, refresh]);
   const models = catalog?.models.filter(model => model.tare === tare) ?? [];
   const model = models.find(item => item.id === modelId);
   if (!catalog) return <p role={catalogError ? 'alert' : 'status'}>{catalogError ? 'Не удалось загрузить справочник. Откройте форму повторно.' : 'Загрузка справочника…'}</p>;
@@ -25,6 +25,7 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
     const form = event.currentTarget;
     const data = new FormData(form);
     submit({
+      departure: catalog.departure,
       route: fixedRoute ?? { containerDirection: direction, manifestDirection: String(data.get('manifest')) },
       contents: fixedContents ?? String(data.get('contents')),
       tareModelId: modelId, tareNumber: data.get('tareNumber')?.toString(), sealNumber: data.get('sealNumber')?.toString(),
@@ -45,11 +46,10 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
       <option value="">Выберите направление</option>{catalog.routes.filter(pair => pair.containerDirection === (fixedRoute?.containerDirection ?? direction)).map(pair => <option key={pair.manifestDirection}>{pair.manifestDirection}</option>)}
     </select></label>
     <label className="form-field">Вид вложения<select required disabled={!!fixedContents} name="contents" defaultValue={fixedContents ?? ''}>
-      <option value="">Выберите вид вложения</option>{catalog.contents.map(item => <option key={item}>{item}</option>)}
+      <option value="">Выберите вид вложения</option>{(fixedContents ? catalog.contents : model?.contents ?? catalog.contents).map(item => <option key={item}>{item}</option>)}
     </select></label>
-    <label className="form-field">Номер тары — при наличии<input name="tareNumber" disabled={service.capabilities?.editOpenContainer === false} /></label>
-    <label className="form-field">Номер пломбы — при наличии<input name="sealNumber" disabled={service.capabilities?.editOpenContainer === false} /></label>
-    {service.capabilities?.editOpenContainer === false && <small>Реквизиты можно указать при закрытии ёмкости.</small>}
+    <label className="form-field">Номер тары{!model?.requiresTareNumber && ' — при наличии'}<input required={model?.requiresTareNumber} name="tareNumber" /></label>
+    <label className="form-field">Номер пломбы{!model?.requiresSealNumber && ' — при наличии'}<input required={model?.requiresSealNumber} name="sealNumber" /></label>
     {error && <p className="notice error" role="alert">{error}</p>}
     <footer className="actions"><button type="button" onClick={event => { if (event.currentTarget.form) delete event.currentTarget.form.dataset.unsaved; cancel(); }} disabled={busy}>Отмена</button><button className="primary" disabled={busy}>{label}</button></footer>
   </form>;

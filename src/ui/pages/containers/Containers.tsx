@@ -1,7 +1,7 @@
 import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
 import { ChevronRight, Plus, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { Container, ContainerDraft, PostalService } from '../../../contracts/PostalService';
+import type { Container, ContainerDraft, PostalViewService } from '../../../contracts/PostalService';
 import { ContainerForm } from '../../components/ContainerForm';
 import { grams } from '../../components/ContainerPicker';
 import { containerErrors } from '../../components/containerErrors';
@@ -9,17 +9,18 @@ import { ContainerCard } from './ContainerCard';
 
 import { ContainerStatus } from './ContainerStatus';
 
-export function Containers({ service, page, office }: { service: PostalService; page?: string; office?: string }) {
+export function Containers({ service, page, office }: { service: PostalViewService; page?: string; office?: string }) {
   if (page === 'new') return <CreateContainer service={service} />;
   if (page === 'open') return <Registry key={page} service={service} office={office} initiallyOpen />;
   if (page) return <ContainerCard key={page} service={service} spi={page} />;
   return <Registry service={service} office={office} />;
 }
 
-function CreateContainer({ service }: { service: PostalService }) {
+function CreateContainer({ service }: { service: PostalViewService }) {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
   async function create(draft: ContainerDraft, markSaved: () => void) {
     if (lock.current) return;
     lock.current = true;
@@ -28,7 +29,10 @@ function CreateContainer({ service }: { service: PostalService }) {
     try {
       const result = await service.changeContainer({ type: 'create', draft, commandId: crypto.randomUUID() });
       if (result.status === 'ok') { markSaved(); window.location.hash = '#containers/' + result.detail.container.spi; }
-      else setError(containerErrors[result.status]);
+      else {
+        setError(containerErrors[result.status]);
+        if (result.status === 'stale_state') setRefresh(value => value + 1);
+      }
     } catch {
       setError('Не удалось создать ёмкость. Повторите попытку.');
     } finally {
@@ -40,16 +44,14 @@ function CreateContainer({ service }: { service: PostalService }) {
     <a className="back-link" href="#containers">‹ Все ёмкости</a>
     <h1>Новая ёмкость</h1>
     <section className="card container-create">
-      {service.capabilities?.standaloneCreate === false
-        ? <p>Общий сервис создаёт ёмкость при вложении отправления. Начните в разделе <a className="context-link" href="#processing">Обработка</a>.</p>
-        : <ContainerForm service={service} submit={create} busy={busy} error={error} cancel={() => { window.location.hash = '#containers'; }} />}
+      <ContainerForm service={service} refresh={refresh} submit={create} busy={busy} error={error} cancel={() => { window.location.hash = '#containers'; }} />
     </section>
   </div>;
 }
 
 const tabs = [['all', 'Все'], ['open', 'Открытые'], ['closed', 'Закрытые']] as const;
 
-function Registry({ service, initiallyOpen, office }: { service: PostalService; initiallyOpen?: boolean; office?: string }) {
+function Registry({ service, initiallyOpen, office }: { service: PostalViewService; initiallyOpen?: boolean; office?: string }) {
   const focusRevision = useWorkspaceFocus(service);
   const [records, setRecords] = useState<Container[]>();
   const [error, setError] = useState('');

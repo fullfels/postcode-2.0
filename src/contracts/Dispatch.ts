@@ -55,7 +55,8 @@ export type DepartureCommand =
   | { commandId: string; token: string };
 
 export type DepartureResult = { status: 'ok'; departure: Departure } |
-  { status: 'not_ready' | 'stale_state' | 'count_mismatch' | 'already_transferred' | 'command_id_conflict' };
+  { status: 'count_mismatch'; expectedPlaces?: number; countedPlaces?: number } |
+  { status: 'not_ready' | 'stale_state' | 'already_transferred' | 'command_id_conflict' };
 
 export interface DispatchOperations {
   getDeparture(): Promise<Departure>;

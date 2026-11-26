@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 test('поиск, выбор ёмкости, вложение и защита от дубликата', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   const scanner = page.getByLabel('Штриховой идентификатор');
   await expect(page.getByText('Ожидание сканирования')).toBeVisible();
   await page.screenshot({ path: info.outputPath('S01.png') });
@@ -28,7 +28,7 @@ test('поиск, выбор ёмкости, вложение и защита о
 });
 
 test('маршрут пересчитывается после изменения индекса', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await page.getByLabel('Штриховой идентификатор').fill('IN261116000001');
   await page.getByRole('button', { name: 'Найти' }).click();
   await page.getByRole('button', { name: 'Изменить реквизиты' }).click();
@@ -39,7 +39,7 @@ test('маршрут пересчитывается после изменени�
 });
 
 test('отсутствующий ШИ сохраняется при ручной регистрации', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   const scanner = page.getByLabel('Штриховой идентификатор');
   await scanner.fill('IN261116999999');
   await scanner.press('Enter');

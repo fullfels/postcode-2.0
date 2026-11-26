@@ -2,7 +2,7 @@ import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
 import { Check, AlertCircle } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Departure, DepartureResult } from '../../../contracts/Dispatch';
-import type { PostalService } from '../../../contracts/PostalService';
+import type { PostalViewService } from '../../../contracts/PostalService';
 import { Drawer } from '../../components/Drawer';
 import { grams } from '../../components/ContainerPicker';
 
@@ -17,7 +17,7 @@ const failure = {
   command_id_conflict: 'Команда конфликтует с предыдущей. Повторите действие.',
 };
 
-export function Dispatch({ service }: { service: PostalService }) {
+export function Dispatch({ service }: { service: PostalViewService }) {
   const focusRevision = useWorkspaceFocus(service);
   const [view, setView] = useState<Departure>();
   const [count, setCount] = useState('');
@@ -40,7 +40,9 @@ export function Dispatch({ service }: { service: PostalService }) {
     try {
       const result = await action();
       if (result.status !== 'ok') {
-        setError(failure[result.status]);
+        setError(result.status === 'count_mismatch' && result.expectedPlaces !== undefined
+          ? `Количество мест не совпадает. Ожидалось: ${result.expectedPlaces}. Указано: ${result.countedPlaces}.`
+          : failure[result.status]);
         setView(await service.getDeparture());
       } else {
         setView(result.departure);

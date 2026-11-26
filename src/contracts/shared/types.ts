@@ -365,6 +365,8 @@ export type AssignTarget =
     }
   | {
       kind: 'new';
+      tareNumber?: string | null;
+      sealNumber?: string | null;
       containerType: ContainerType;
       tareModel: TareModel;
       contentsType: ContentsType;
@@ -503,7 +505,72 @@ export interface RecordPrintResultResult {
 }
 
 /** Команда подтверждения сверки состава и версий документов с водителем. */
+export interface CreateContainerCommand {
+  commandId: string;
+  departureId: string;
+  expectedDepartureRevision: number;
+  pair: DirectionPair;
+  contentsType: ContentsType;
+  containerType: ContainerType;
+  tareModel: TareModel;
+  tareNumber?: string | null;
+  sealNumber?: string | null;
+}
+
+export interface ContainerRevisionCommand {
+  commandId: string;
+  containerSpi: string;
+  expectedRevision: number;
+}
+
+export interface DiscardEmptyContainerResult {
+  containerSpi: string;
+  departure: DepartureSummary;
+}
+
+export interface UpdateContainerDetailsCommand extends ContainerRevisionCommand {
+  changes: { tareNumber?: string | null; sealNumber?: string | null };
+}
+
+export interface ContainerDetailsResult {
+  container: ContainerView;
+  departure: DepartureSummary;
+}
+
+export interface CatalogValue<T extends string = string> { code: T; label: string }
+
+export interface PostalCatalogs {
+  version: string;
+  departureId: string | null;
+  directions: DirectionPair[];
+  tareModels: {
+    tareModel: TareModel;
+    containerType: ContainerType;
+    emptyTareG: number;
+    maxGrossG: number;
+    contentsTypes: ContentsType[];
+    requiresTareNumber: boolean;
+    requiresSealNumber: boolean;
+  }[];
+  manual: {
+    origin: CatalogValue<Origin>[];
+    kind: CatalogValue<ShipmentKind>[];
+    category: CatalogValue<MailCategory>[];
+    countryCode: CatalogValue[];
+    basisCode: CatalogValue<ManualPermissionGrounds['basisCode']>[];
+  };
+  transport: CatalogValue<TransportMode>[];
+  ranks: CatalogValue<MailRank>[];
+}
+
+export interface ContainerContents {
+  container: ContainerView | ClosedContainerSnapshot;
+  items: { membership: Membership; shipment: Shipment }[];
+  transferred: boolean;
+}
+
 export interface ConfirmReconciliationCommand {
+  countedPlaces: number;
   commandId: string;
   departureId: string;
   expectedRevision: number;
@@ -511,6 +578,7 @@ export interface ConfirmReconciliationCommand {
 }
 
 export interface ReconciliationResult {
+  countedPlaces: number;
   departure: DepartureSummary;
   reconciledAt: string;
   documentVersionIds: string[];
@@ -539,6 +607,7 @@ export interface TransferResult {
 
 /** Фильтры поиска по архиву (§5 п.7 и FR-11). */
 export interface ArchiveQuery {
+  departureId?: string;
   containerSpi?: string;
   documentNumber?: string;
   dateFrom?: string;
@@ -589,6 +658,8 @@ export interface CommandReceipt<TResult = unknown> {
 
 /** Типизированные ошибки команд PostalService с контекстом для UI (§3–4). */
 export type PostalServiceError =
+  | { code: 'count_mismatch'; expectedPlaces: number; countedPlaces: number }
+  | { code: 'container_not_empty'; containerSpi: string }
   | {
       code: 'command_id_conflict';
       commandId: string;

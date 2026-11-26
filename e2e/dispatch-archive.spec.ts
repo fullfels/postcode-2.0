@@ -23,7 +23,7 @@ async function sendToContainer(page: Page, spi: string, expected: string) {
 }
 
 test('контекстная навигация сохраняет ШИ, реестр исключает переданную ёмкость', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await page.getByLabel(scannerLabel).fill('IN261116000001');
   await appLink(page, 'Ёмкости').click();
   await expect(page.getByRole('button', { name: 'Все 8', exact: true })).toBeVisible();
@@ -38,7 +38,7 @@ test('контекстная навигация сохраняет ШИ, рее�
 });
 
 test('сканирование → документы → сверка → вывоз → архивная перепечать', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-two-places');
   await appLink(page, 'Вывоз').click();
   await expect(page.getByText('Не готов к вывозу')).toBeVisible();
   const transfer = page.getByRole('button', { name: 'Подтвердить передачу' });
@@ -115,7 +115,7 @@ test('сканирование → документы → сверка → вы�
 });
 
 test('переход с несохранённой формы требует подтверждения', async ({ page }) => {
-  await page.goto('/#containers/new');
+  await page.goto('/?postal=fixture-two-places#containers/new');
   const tare = page.getByLabel('Номер тары — при наличии');
   await tare.fill('черновик');
   const rejected = new Promise<string>(resolve => {
@@ -130,7 +130,7 @@ test('переход с несохранённой формы требует п�
 });
 
 test('контекстные ссылки ведут к открытому месту, конкретному ярлыку и составу дубликата', async ({ page }) => {
-  await page.goto('/#documents');
+  await page.goto('/?postal=fixture-two-places#documents');
   await page.getByRole('link', { name: 'Открытые ёмкости', exact: true }).click();
   await expect(page.getByRole('button', { name: /^Открытые / })).toHaveAttribute('aria-pressed', 'true');
 

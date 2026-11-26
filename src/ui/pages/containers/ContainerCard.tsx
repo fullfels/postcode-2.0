@@ -1,7 +1,7 @@
 import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
-import { Box, MoreHorizontal, Search } from 'lucide-react';
+import { PackageOpen, MoreHorizontal, Search } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { ContainerCandidate, ContainerCommand, ContainerDetail, PostalService, Shipment } from '../../../contracts/PostalService';
+import type { ContainerCandidate, ContainerCommand, ContainerDetail, PostalViewService, Shipment } from '../../../contracts/PostalService';
 import { Drawer } from '../../components/Drawer';
 import { ContainerPicker, grams } from '../../components/ContainerPicker';
 import { containerErrors } from '../../components/containerErrors';
@@ -9,15 +9,15 @@ import { ContainerStatus } from './ContainerStatus';
 
 const originLabels = { return: 'Возвращаемое', forwarding: 'Досылаемое', accepted: 'Принятое' };
 type Panel =
-  | { type: 'update' | 'close' | 'reopen' }
+  | { type: 'update' | 'close' | 'reopen' | 'discard' }
   | { type: 'remove' | 'move'; shipment: Shipment };
 
 const panelLabels = {
   update: 'Реквизиты тары', close: 'Закрыть ёмкость?', reopen: 'Переоткрыть ёмкость?',
-  remove: 'Исключить отправление?', move: 'Перенос отправления',
+  discard: 'Удалить пустую ёмкость?', remove: 'Исключить отправление?', move: 'Перенос отправления',
 };
 
-export function ContainerCard({ service, spi }: { service: PostalService; spi: string }) {
+export function ContainerCard({ service, spi }: { service: PostalViewService; spi: string }) {
   const focusRevision = useWorkspaceFocus(service);
   const [archiveId, setArchiveId] = useState<string>();
   const [detail, setDetail] = useState<ContainerDetail | null>();
@@ -40,10 +40,9 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
 
   if (!detail) return <div className="containers-page"><a className="back-link" href="#containers">‹ Все ёмкости</a>
     <p role={detail === null ? 'alert' : 'status'}>{error || (detail === null ? 'Ёмкость не найдена.' : 'Загрузка ёмкости…')}</p></div>;
-  const { container, shipments, unresolvedShipmentSpis = [] } = detail;
+  const { container, shipments, tareRequirements, unresolvedShipmentSpis = [] } = detail;
   const itemCount = shipments.length + unresolvedShipmentSpis.length;
   const unresolved = unresolvedShipmentSpis.filter(item => item.includes(search.trim().toUpperCase()));
-  const editAtClosure = service.capabilities?.editOpenContainer === false;
   const isOpen = container.status === 'open';
   const gross = container.measuredGrossG ?? container.grossG;
   const visible = shipments.filter(item => item.spi.includes(search.trim().toUpperCase()));
@@ -53,13 +52,25 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
 
   type Change = Exclude<ContainerCommand, { type: 'create' }>;
   type Action<T = Change> = T extends Change ? Omit<T, 'commandId' | 'spi' | 'revision'> : never;
-  async function change(action: Action) {
+  async function change(action: Action | { type: 'discard' }) {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);
     setError('');
     try {
-      const result = await service.changeContainer({ ...action, spi, revision: container.revision, commandId: crypto.randomUUID() });
+      const command = { spi, revision: container.revision, commandId: crypto.randomUUID() };
+      if (action.type === 'discard') {
+        const result = await service.discardEmptyContainer?.(command);
+        if (result?.status === 'ok') {
+          dismiss();
+          window.location.hash = '#containers';
+        } else if (result) {
+          setError(containerErrors[result.status]);
+          if (result.status === 'stale_state') setDetail(await service.getContainer(spi) ?? null);
+        }
+        return;
+      }
+      const result = await service.changeContainer({ ...action, ...command });
       if (result.status !== 'ok') {
         setError(containerErrors[result.status]);
         if (result.status === 'stale_state') {
@@ -88,10 +99,10 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
       case 'update': return change({ type: 'update', tareNumber: String(values.get('tareNumber')), sealNumber: String(values.get('sealNumber')) });
       case 'close': {
         const measured = String(values.get('measured')).trim();
-        return change({ type: 'close', measuredGrossG: measured && !/^\d+$/.test(measured) ? NaN : measured ? Number(measured) : undefined,
-          ...(editAtClosure ? { tareNumber: String(values.get('tareNumber')), sealNumber: String(values.get('sealNumber')) } : {}) });
+        return change({ type: 'close', measuredGrossG: measured && !/^\d+$/.test(measured) ? NaN : measured ? Number(measured) : undefined });
       }
       case 'remove': return change({ type: 'remove', shipmentSpi: panel.shipment.spi });
+      case 'discard': return change({ type: 'discard' });
       case 'reopen': return change({ type: 'reopen' });
     }
   }
@@ -123,6 +134,10 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
 
     <div className="container-workspace">
       <section className="card composition">
+        {!itemCount ? <div className="empty-composition"><PackageOpen aria-hidden="true" />
+          <strong>В ёмкости пока нет отправлений</strong>
+          {isOpen && <p>Для добавления отправлений перейдите в раздел <a className="context-link" href="#processing">Обработка</a>.</p>}
+        </div> : <>
         <div className="container-heading"><h2>Состав ёмкости</h2><small>Отправлений: {itemCount}</small></div>
         <label className="search-control"><Search /><input aria-label="Найти отправление по ШИ" placeholder="Найти отправление по ШИ" disabled={!itemCount} value={search} onChange={event => setSearch(event.target.value)} /></label>
         <div className="table-scroll composition-scroll"><table aria-label="Состав ёмкости"><thead><tr>
@@ -136,13 +151,14 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
               <button onClick={() => show({ type: 'move', shipment: item })}>Перенести</button>
             </div>}</td>}
         </tr>)}{unresolved.map(item => <tr key={item}><td className="mono">{item}</td><td colSpan={isOpen ? 5 : 4}>Реквизиты отправления недоступны в общем контракте</td></tr>)}
-        {!visible.length && !unresolved.length && <tr><td colSpan={isOpen ? 6 : 5}>{itemCount ? 'Отправления не найдены' : <div className="empty-composition"><Box aria-hidden="true" /><strong>В ёмкости пока нет отправлений</strong>{isOpen && <p>Для добавления отправлений перейдите в раздел <a className="context-link" href="#processing">Обработка</a>.</p>}</div>}</td></tr>}</tbody></table></div>
-        <footer><small>Показано {visible.length + unresolved.length} из {itemCount}</small><small>Масса вложений: {grams(container.grossG - container.emptyTareG)}</small></footer>
+        {!visible.length && !unresolved.length && <tr><td colSpan={isOpen ? 6 : 5}>Отправления не найдены</td></tr>}</tbody></table></div>
+        <footer><small>Показано {visible.length + unresolved.length} из {itemCount}</small><small>Масса вложений: {grams(container.grossG - container.emptyTareG)}</small></footer></>}
       </section>
       <section className="card requisites"><h2>Реквизиты тары</h2>
         <dl>{requisites.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-        {isOpen ? <><small>При закрытии можно указать измеренную массу.</small><button disabled={editAtClosure} onClick={() => show({ type: 'update' })}>Изменить реквизиты</button>
-          {editAtClosure && <small>Общий сервис сохраняет реквизиты при закрытии ёмкости.</small>}</> :
+        {isOpen ? <><small>При закрытии можно указать измеренную массу.</small><button onClick={() => show({ type: 'update' })}>Изменить реквизиты</button>
+          {!itemCount && service.discardEmptyContainer && <button onClick={() => show({ type: 'discard' })}>Удалить пустую ёмкость</button>}
+          </> :
           container.status === 'closed' ? <><small>Для изменения состава переоткройте ёмкость.</small><button onClick={() => show({ type: 'reopen' })}>Переоткрыть ёмкость</button></> :
             <p className="notice warning">Ёмкость передана. Состав и реквизиты зафиксированы.</p>}
       </section>
@@ -154,16 +170,13 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
       <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }} onSubmit={confirm}>
         <p className="mono">{spi} · {container.tare}</p>
         {panel.type === 'update' && <>
-          <label className="form-field">Номер тары — при наличии<input name="tareNumber" defaultValue={container.tareNumber} /></label>
-          <label className="form-field">Номер пломбы — при наличии<input name="sealNumber" defaultValue={container.sealNumber} /></label>
+          <label className="form-field">Номер тары{!tareRequirements?.requiresTareNumber && ' — при наличии'}<input required={tareRequirements?.requiresTareNumber} name="tareNumber" defaultValue={container.tareNumber} /></label>
+          <label className="form-field">Номер пломбы{!tareRequirements?.requiresSealNumber && ' — при наличии'}<input required={tareRequirements?.requiresSealNumber} name="sealNumber" defaultValue={container.sealNumber} /></label>
         </>}
+        {panel.type === 'discard' && <p>Пустая ёмкость будет исключена из текущего вывоза.</p>}
         {panel.type === 'remove' && <p>Отправление <b className="mono">{panel.shipment.spi}</b> станет доступно для повторной обработки.</p>}
         {panel.type === 'close' && <>
           <p>Отправлений: {itemCount} · расчётное брутто: {grams(container.grossG)}.</p>
-          {editAtClosure && <>
-            <label className="form-field">Номер тары — при наличии<input name="tareNumber" defaultValue={container.tareNumber} /></label>
-            <label className="form-field">Номер пломбы — при наличии<input name="sealNumber" defaultValue={container.sealNumber} /></label>
-          </>}
           <label className="form-field">Измеренное брутто, г — необязательно<input name="measured" inputMode="numeric" /></label>
           <small>Допустимо от {grams(container.grossG)} до {grams(container.limitG)}. Если поле пустое, используется расчётная масса.</small>
           <p>Проверьте физический состав и реквизиты тары.</p>
@@ -171,14 +184,14 @@ export function ContainerCard({ service, spi }: { service: PostalService; spi: s
         {panel.type === 'reopen' && <p className="notice warning">Измеренная масса будет сброшена. Ярлык и ф.23а потребуют обновления, а вывоз — повторной сверки после подключения документов.</p>}
         {error && <p className="notice error" role="alert">{error}</p>}
         <footer className="actions"><button type="button" onClick={dismiss} disabled={busy}>Отмена</button>
-          <button className="primary" disabled={busy}>{panel.type === 'update' ? 'Сохранить реквизиты' : panel.type === 'close' ? 'Закрыть ёмкость' : panel.type === 'reopen' ? 'Переоткрыть ёмкость' : 'Исключить отправление'}</button></footer>
+          <button className="primary" disabled={busy}>{panel.type === 'update' ? 'Сохранить реквизиты' : panel.type === 'close' ? 'Закрыть ёмкость' : panel.type === 'reopen' ? 'Переоткрыть ёмкость' : panel.type === 'discard' ? 'Удалить ёмкость' : 'Исключить отправление'}</button></footer>
       </form>
     </Drawer>}
   </div>;
 }
 
 function Transfer({ service, detail, shipment, busy, error, dismiss, confirm }: {
-  service: PostalService; detail: ContainerDetail; shipment: Shipment; busy: boolean; error: string;
+  service: PostalViewService; detail: ContainerDetail; shipment: Shipment; busy: boolean; error: string;
   dismiss(): void; confirm(target: { spi: string; revision: number }): void;
 }) {
   const [candidates, setCandidates] = useState<ContainerCandidate[]>();

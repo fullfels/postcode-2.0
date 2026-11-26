@@ -21,7 +21,7 @@ async function openCard(page: Page, spi: string) {
 
 async function chooseModel(scope: Page | Locator) {
   await scope.getByLabel('Вид тары').selectOption('Коробка');
-  await scope.getByLabel('Модель тары').selectOption('box');
+  await scope.getByLabel('Модель тары').selectOption('box_standard');
 }
 
 async function action(page: Page, spi: string, name: string) {
@@ -30,7 +30,7 @@ async function action(page: Page, spi: string, name: string) {
 }
 
 test('выбор текстом строки и блокировка несовместимой ёмкости', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await scan(page, 'IN261116000225');
   await page.getByRole('button', { name: 'Выбрать другую ёмкость' }).click();
   const dialog = page.getByRole('dialog');
@@ -50,7 +50,7 @@ test('выбор текстом строки и блокировка несов�
 });
 
 test('радиогруппа поддерживает клавиши и не выполняет вложение', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await scan(page);
   await page.getByRole('button', { name: 'Выбрать другую ёмкость' }).click();
   const dialog = page.getByRole('dialog');
@@ -65,7 +65,7 @@ test('радиогруппа поддерживает клавиши и не в�
 });
 
 test('реестр, создание, реквизиты и запрет закрытия пустой', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await openRegistry(page);
   await expect(page.getByRole('table')).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(info.project.use.viewport?.width);
@@ -83,7 +83,7 @@ test('реестр, создание, реквизиты и запрет зак�
   await expect(page.getByLabel('Номер пломбы — при наличии', { exact: true })).toBeVisible();
   await page.getByLabel('Направление ёмкости').selectOption('101761');
   await page.getByLabel('Направление накладной').selectOption('108970');
-  await page.getByLabel('Вид вложения').selectOption('ПК');
+  await page.getByLabel('Вид вложения').selectOption('Заказные');
   await page.getByRole('button', { name: 'Создать ёмкость', exact: true }).click();
   await expect(page.getByText('В ёмкости пока нет отправлений')).toBeVisible();
   await page.getByRole('button', { name: 'Изменить реквизиты' }).click();
@@ -92,14 +92,14 @@ test('реестр, создание, реквизиты и запрет зак�
   await expect(page.getByText('PL-100', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Закрыть ёмкость' })).toBeDisabled();
   await expect(page.getByText('Сначала вложите отправление')).toBeVisible();
-  const next = page.getByRole('table').getByRole('link', { name: 'Обработка' });
+  const next = page.getByRole('link', { name: 'Обработка', exact: true }).last();
   await next.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByLabel('Штриховой идентификатор')).toBeVisible();
 });
 
 test('обработка, состав, перенос, закрытие, переоткрытие и исключение', async ({ page }, info) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await scan(page);
   await page.getByRole('button', { name: 'Подтвердить вложение' }).click();
   await expect(page.getByText('Вложено', { exact: true })).toBeVisible();
@@ -138,14 +138,14 @@ test('обработка, состав, перенос, закрытие, пер
   await expect(page.getByText('Не указана', { exact: true })).toBeVisible();
   await action(page, shipment, 'Исключить');
   await dialog.getByRole('button', { name: 'Исключить отправление' }).click();
-  await expect(table.getByText('В ёмкости пока нет отправлений')).toBeVisible();
+  await expect(page.getByText('В ёмкости пока нет отправлений')).toBeVisible();
   await page.getByRole('navigation', { name: 'Рабочее место' }).getByRole('link', { name: 'Обработка', exact: true }).click();
   await scan(page);
   await expect(page.getByText('Сведения об отправлении')).toBeVisible();
 });
 
 test('новая ёмкость из обработки создаётся вместе с первым вложением', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   await scan(page);
   await page.getByRole('button', { name: 'Выбрать другую ёмкость' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Открыть новую ёмкость' }).click();
@@ -162,7 +162,7 @@ test('новая ёмкость из обработки создаётся вм�
 });
 
 test('перенос без подходящей цели заблокирован, переданная ёмкость неизменяема', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/?postal=fixture-registry');
   const forwarding = 'IN261116000004';
   await scan(page, forwarding);
   await page.getByRole('button', { name: 'Подтвердить вложение' }).click();

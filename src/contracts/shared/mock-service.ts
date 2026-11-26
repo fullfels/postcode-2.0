@@ -4,7 +4,7 @@ import type {
   CapacityOption, ClosedContainerSnapshot, CommandResult, ContainerView, DirectionPair,
   DocumentRenderInput, DocumentSummary, EvaluateInput, EvaluateResult, Membership,
   PostalServiceError, PrintAttempt, Shipment, TareModel, TransferBlockingReason,
-  DepartureSummary, WorkspaceState,
+  DepartureSummary, WorkspaceState, PostalCatalogs, ContainerContents, ReconciliationResult,
 } from './types.ts';
 
 const date = '2026-11-30';
@@ -19,6 +19,25 @@ const tare = {
   kps5_large: { containerType: 'kps5', emptyTareG: 150000, maxGrossG: 500000 },
 } as const;
 
+const manual: PostalCatalogs['manual'] = {
+  origin: [{ code: 'return', label: 'Возвращаемое' }, { code: 'redirect', label: 'Досылаемое' }],
+  kind: [{ code: 'letter', label: 'Письмо' }, { code: 'banderol', label: 'Бандероль' }],
+  category: [{ code: 'declared_value', label: 'С объявленной ценностью' }],
+  countryCode: [{ code: '643', label: 'Россия · 643' }],
+  basisCode: [{ code: 'synthetic_demo_confirmation', label: 'Подтверждение оператора (демо)' }],
+};
+const modelsByContents = {
+  registered: ['box_standard', 'tray_standard', 'bag_standard_10kg', 'kps5_large'],
+  ems: ['bag_standard_32kg', 'kps5_large'],
+} satisfies Record<'registered' | 'ems', TareModel[]>;
+const routeOptions = {
+  '101760': [{ containerDirection: '101761', manifestDirection: '108970', sourceRows: [4781] }],
+  '140000': [{ containerDirection: '108980', manifestDirection: '108970', sourceRows: [4774] }],
+  '420000': [{ containerDirection: '140984', manifestDirection: '108970', sourceRows: [880] }],
+} satisfies Record<string, DirectionPair[]>;
+const validNumber = (value: unknown) => value == null || typeof value === 'string';
+const numberOrNull = (value?: string | null) => value?.trim() || null;
+
 export const demoSpi = {
   returned: 'IN261116000001', redirected: 'IN261116000004', twoRoutes: 'IN261116000219',
   activeStorage: 'IN261116900001', noRoute: 'IN261116900002',
@@ -30,7 +49,7 @@ const ok = <T>(data: T): CommandResult<T> => ({ ok: true, data });
 const fail = (error: PostalServiceError): CommandResult<never> => ({ ok: false, error });
 const invalid = (...fields: string[]) => fail({ code: 'validation_error', fields });
 const normalize = (spi: string) => spi.trim().toUpperCase();
-const validSpi = (spi: string) => /^(?:IN\d{12}|[A-Z]{2}\d{10}[A-Z]{2})$/.test(spi);
+const validSpi = (spi: string) => /^(?:IN\d{12}|\d{14}|[A-Z]{2}\d{9,10}[A-Z]{2})$/.test(spi);
 
 function fingerprint(value: unknown): string {
   return JSON.stringify(value, (_, item: unknown) =>
@@ -70,6 +89,7 @@ function placeholderPdf(input: DocumentRenderInput): Uint8Array {
 export interface MockPostalOptions {
   renderPdf?: (input: DocumentRenderInput) => Uint8Array | Promise<Uint8Array>;
   failFirstPdf?: boolean;
+  fixture?: 'registry' | 'two-places';
 }
 
 export function createMockPostalService(options: MockPostalOptions = {}): PostalService {
@@ -85,6 +105,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
     { ...base, spi: demoSpi.unavailableOnce },
     { ...base, spi: demoSpi.heavy, weightG: 9900 },
     { ...base, spi: demoSpi.overflow, weightG: 100 },
+    { ...base, spi: 'IN261116000225', weightG: 100 },
   ];
   const shipments = new Map(fixtures.map(item => [item.spi, item]));
   const containers = new Map<string, ContainerView>();
@@ -95,19 +116,21 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
   const archive = new Map<string, DepartureSummary>();
   const receipts = new Map<string, { fingerprint: string; result: Promise<CommandResult<unknown>> }>();
   let sequence = 0;
+  let manifestSequence = 100;
   let departureSequence = 0;
   let unavailable = true;
   let pdfFailure = options.failFirstPdf ?? false;
   let departure: DepartureSummary;
-  let reconciledIds: string[] = [];
+  let reconciliation: ReconciliationResult | undefined;
+  const closedContents = new Map<string, ContainerContents>();
 
   function newDeparture() {
     departure = {
-      id: `departure-${++departureSequence}`, status: 'active', revision: 0,
+      id: `ВЫВ-${String(++departureSequence).padStart(4, '0')}`, status: 'active', revision: 0,
       containerSpis: [], currentManifestId: null, readyToTransfer: false,
       office, date, reconciled: false, transferredAt: null,
     };
-    reconciledIds = [];
+    reconciliation = undefined;
   }
   newDeparture();
 
@@ -128,10 +151,12 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
     const reasons: TransferBlockingReason[] = [];
     if (!departure.containerSpis.length) reasons.push({ code: 'empty_departure' });
     if (open.length) reasons.push({ code: 'open_containers', containerSpis: open.map(c => c.spi) });
-    if (!departure.currentManifestId) reasons.push({ code: 'missing_manifest' });
     if (pending.length) reasons.push({ code: 'pdf_not_ready', documentIds: pending });
     if (unprinted.length) reasons.push({ code: 'print_not_confirmed', documentIds: unprinted });
-    if (!departure.reconciled) reasons.push({ code: 'reconciliation_required' });
+    if (!departure.currentManifestId) reasons.push({ code: 'missing_manifest' });
+    if (!reconciliation || reconciliation.departure.revision !== departure.revision ||
+      !sameIds(reconciliation.documentVersionIds, current.map(doc => doc.id)) ||
+      reconciliation.countedPlaces !== new Set(departure.containerSpis).size) reasons.push({ code: 'reconciliation_required' });
     return reasons;
   }
 
@@ -148,17 +173,18 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
     });
   }
 
-  function command<T>(name: string, payload: { commandId: string }, run: () => CommandResult<T> | Promise<CommandResult<T>>): Promise<CommandResult<T>> {
+  function command<C extends { commandId: string }, T>(name: string, source: C, run: (payload: C) => CommandResult<T> | Promise<CommandResult<T>>): Promise<CommandResult<T>> {
+    const payload = structuredClone(source);
     const key = fingerprint([name, payload]);
     const previous = receipts.get(payload.commandId);
     if (previous) {
       if (previous.fingerprint !== key) return Promise.resolve(fail({ code: 'command_id_conflict', commandId: payload.commandId }));
       return (previous.result as Promise<CommandResult<T>>).then(result => structuredClone(result));
     }
-    const result = Promise.resolve().then(run).then(value => {
-      if (!value.ok) receipts.delete(payload.commandId);
-      return structuredClone(value);
-    }, (error: unknown) => {
+    const result = Promise.resolve().then(() => {
+      const value = run(payload);
+      return value instanceof Promise ? value.then(result => structuredClone(result)) : structuredClone(value);
+    }).catch((error: unknown) => {
       receipts.delete(payload.commandId);
       throw error;
     });
@@ -174,7 +200,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
     }
     departure.revision++;
     departure.reconciled = false;
-    reconciledIds = [];
+    reconciliation = undefined;
     return oldId ? [oldId] : [];
   }
 
@@ -189,7 +215,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
   function eligible(shipment: Shipment): EvaluateResult['eligibility'] {
     const asOfDate = date;
     if (shipment.sourcePermission !== 'allowed') return { kind: 'blocked', asOfDate, reasonCode: 'source_permission_denied' };
-    if (!Number.isInteger(shipment.weightG) || shipment.weightG <= 0 || !shipment.destination.postalIndex && !shipment.destination.countryCode) {
+    if (!Number.isSafeInteger(shipment.weightG) || shipment.weightG <= 0 || !shipment.destination.postalIndex && !shipment.destination.countryCode) {
       return { kind: 'blocked', asOfDate, reasonCode: 'missing_required_fields', blockingFields: ['weightG', 'destination'] };
     }
     if (shipment.origin === 'accepted') {
@@ -206,14 +232,10 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
 
   function routes(shipment: Shipment): DirectionPair[] {
     if (shipment.office !== office || shipment.classification !== 'domestic') return [];
-    switch (shipment.destination.postalIndex) {
-      case '101760': return [{ containerDirection: '101761', manifestDirection: '108970', sourceRows: [4781] }];
-      case '140000': return [{ containerDirection: '108980', manifestDirection: '108970', sourceRows: [4774] }];
-      case '420000': return shipment.kind === 'courier_online' && mockEvaluateTwoPairs.routing.kind === 'choose'
-        ? mockEvaluateTwoPairs.routing.pairs
-        : [{ containerDirection: '140984', manifestDirection: '108970', sourceRows: [880] }];
-      default: return [];
-    }
+    if (shipment.destination.postalIndex === '420000' && shipment.kind === 'courier_online' &&
+      mockEvaluateTwoPairs.routing.kind === 'choose') return mockEvaluateTwoPairs.routing.pairs;
+    const index = shipment.destination.postalIndex;
+    return index && Object.hasOwn(routeOptions, index) ? routeOptions[index as keyof typeof routeOptions] : [];
   }
 
   const contentsFor = (shipment: Shipment) => shipment.group === 'EMS' ? 'ems' : 'registered';
@@ -232,9 +254,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
         maxGrossG: c.maxGrossG, projectedGrossG, remainingAfterG: c.maxGrossG - projectedGrossG,
       });
     }
-    const models: TareModel[] = shipment.group === 'EMS'
-      ? ['bag_standard_32kg', 'kps5_large']
-      : ['box_standard', 'tray_standard', 'bag_standard_10kg', 'kps5_large'];
+    const models = modelsByContents[contentsType];
     const fresh: CapacityOption[] = models.flatMap(tareModel => {
       const spec = tare[tareModel];
       const projectedGrossG = spec.emptyTareG + shipment.weightG;
@@ -277,14 +297,143 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
 
   function nextDocument(kind: 'label' | 'f23a', ownerId: string, snapshotId: string): DocumentSummary {
     const versions = [...documents.values()].map(d => d.summary).filter(d => d.kind === kind && d.ownerId === ownerId);
-    const number = versions[0]?.number ?? (kind === 'label' ? ownerId : nextNumber());
+    const number = versions[0]?.number ?? (kind === 'label' ? ownerId : '261130114000' + String(++manifestSequence).padStart(4, '0'));
     const version = versions.length + 1;
     return { id: `${kind}-${number}-v${version}`, number, version, generation: 'pending', current: true, kind, date, ownerId, snapshotId };
   }
 
+  const directions = [...Object.values(routeOptions).flat(),
+    ...(mockEvaluateTwoPairs.routing.kind === 'choose' ? mockEvaluateTwoPairs.routing.pairs : [])];
+  const tareModels: PostalCatalogs['tareModels'] = (Object.keys(tare) as TareModel[]).map(tareModel => ({
+    tareModel, ...tare[tareModel], requiresTareNumber: false, requiresSealNumber: false,
+    contentsTypes: (Object.keys(modelsByContents) as (keyof typeof modelsByContents)[])
+      .filter(contents => modelsByContents[contents].some(model => model === tareModel)),
+  }));
+
+  function createOpen(pair: DirectionPair, contentsType: ContainerView['contentsType'], model: TareModel,
+    tareNumber?: string | null, sealNumber?: string | null): ContainerView {
+    const container: ContainerView = {
+      spi: nextNumber(), office, departureId: departure.id, status: 'open', revision: 0,
+      containerDirection: pair.containerDirection, manifestDirection: pair.manifestDirection,
+      contentsType, tareModel: model, ...tare[model], tareNumber: numberOrNull(tareNumber),
+      sealNumber: numberOrNull(sealNumber), itemSpis: [], itemCount: 0,
+      calculatedGrossG: tare[model].emptyTareG, measuredGrossG: null, snapshotId: null,
+    };
+    containers.set(container.spi, container);
+    departure.containerSpis.push(container.spi);
+    return container;
+  }
+
+  function contentsOf(container: ContainerContents['container']): ContainerContents {
+    return {
+      container, transferred: archive.has(container.departureId),
+      items: container.itemSpis.map(spi => ({ membership: memberships.get(spi)!, shipment: shipments.get(spi)! })),
+    };
+  }
+
+  // Regression fixtures reproduce the previous registry and active dispatch datasets.
+  if (options.fixture) {
+    const primary = routeOptions['101760'][0];
+    const redirect = routeOptions['420000'][0];
+    const cut = (place: ContainerView, pair: DirectionPair, weightG: number) => {
+      const spi = 'IN26111680' + place.spi.slice(-4);
+      const record = { ...base, spi, weightG };
+      shipments.set(spi, record);
+      memberships.set(spi, { spi, containerSpi: place.spi, weightG, pair, planVersion: catalogVersion, assignedAt: time });
+      syncContainer(place);
+    };
+    cut(createOpen(primary, 'registered', 'box_standard'), primary, 3150);
+    if (options.fixture === 'two-places') sequence = 3;
+    else {
+      createOpen(primary, 'registered', 'box_standard');
+      cut(createOpen(primary, 'registered', 'box_standard'), primary, 9900);
+    }
+    createOpen(redirect, 'registered', 'bag_standard_10kg');
+    if (options.fixture === 'registry') {
+      for (const pair of directions.filter(pair => !samePair(pair, primary) && !samePair(pair, redirect))) {
+        createOpen(pair, 'registered', 'box_standard');
+      }
+      function closed(archived: boolean) {
+        const place = createOpen(primary, 'registered', 'box_standard');
+        cut(place, primary, 200);
+        if (archived) {
+          place.departureId = 'ВЫВ-0000';
+          departure.containerSpis = departure.containerSpis.filter(spi => spi !== place.spi);
+        }
+        place.snapshotId = `closure-${place.spi}-${++place.revision}`;
+        place.status = 'closed';
+        const snapshot: ClosedContainerSnapshot = {
+          ...place, snapshotId: place.snapshotId, closedAt: time, catalogVersion, documentGrossG: place.calculatedGrossG,
+        };
+        closures.set(place.spi, snapshot);
+        closedContents.set(snapshot.snapshotId, structuredClone(contentsOf(snapshot)));
+        if (archived) archive.set(place.departureId, {
+          ...departure, id: place.departureId, status: 'transferred', containerSpis: [place.spi], transferredAt: time,
+        });
+      }
+      closed(false);
+      closed(true);
+    }
+  }
+
   return {
+    async getCatalogs() {
+      return structuredClone({
+        version: catalogVersion, departureId: departure.status === 'active' ? departure.id : null,
+        directions, tareModels, manual,
+        transport: [{ code: 'ground', label: 'Наземный' }],
+        ranks: [{ code: 'none', label: 'Без разряда' }],
+      });
+    },
+    async getContainerContents({ containerSpi, snapshotId }) {
+      const current = containers.get(containerSpi);
+      const historical = snapshotId || current?.snapshotId;
+      const saved = historical ? closedContents.get(historical) : undefined;
+      if (historical) return saved?.container.spi === containerSpi
+        ? structuredClone({ ...saved, transferred: archive.has(saved.container.departureId) }) : undefined;
+      return current ? structuredClone(contentsOf(current)) : undefined;
+    },
+    createContainer: c => command('createContainer', c, c => {
+      if (departure.id !== c.departureId) return archive.has(c.departureId)
+        ? stale('departure', c.departureId, departure.id) : invalid('departureId');
+      if (departure.status !== 'active') return transferredError();
+      if (departure.revision !== c.expectedDepartureRevision) return stale('departure', c.expectedDepartureRevision, departure.revision);
+      if (!c.pair || !directions.some(pair => samePair(pair, c.pair) && sameIds(pair.sourceRows.map(String), c.pair.sourceRows?.map(String) ?? []))) return invalid('pair');
+      const model = tareModels.find(item => item.tareModel === c.tareModel && item.containerType === c.containerType);
+      if (!model?.contentsTypes.includes(c.contentsType)) return invalid('tareModel', 'contentsType', 'containerType');
+      if (!validNumber(c.tareNumber) || !validNumber(c.sealNumber) ||
+        (model.requiresTareNumber && !numberOrNull(c.tareNumber)) ||
+        (model.requiresSealNumber && !numberOrNull(c.sealNumber))) return invalid('tareNumber', 'sealNumber');
+      const container = createOpen(c.pair, c.contentsType, c.tareModel, c.tareNumber, c.sealNumber);
+      invalidateManifest();
+      return ok({ container, departure: departureView() });
+    }),
+    discardEmptyContainer: c => command('discardEmptyContainer', c, c => {
+      const result = containerFor(c.containerSpi, c.expectedRevision);
+      if (!result.ok) return result;
+      const container = result.data;
+      if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
+      if (container.itemSpis.length) return fail({ code: 'container_not_empty', containerSpi: container.spi });
+      containers.delete(container.spi);
+      departure.containerSpis = departure.containerSpis.filter(spi => spi !== container.spi);
+      invalidateManifest();
+      return ok({ containerSpi: container.spi, departure: departureView() });
+    }),
+    updateContainerDetails: c => command('updateContainerDetails', c, c => {
+      const result = containerFor(c.containerSpi, c.expectedRevision);
+      if (!result.ok) return result;
+      const container = result.data;
+      if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
+      const changes = c.changes;
+      if (!changes || !Object.keys(changes).length || Object.keys(changes).some(field => field !== 'tareNumber' && field !== 'sealNumber') ||
+        !validNumber(changes.tareNumber) || !validNumber(changes.sealNumber)) return invalid('changes');
+      if (changes.tareNumber !== undefined) container.tareNumber = numberOrNull(changes.tareNumber);
+      if (changes.sealNumber !== undefined) container.sealNumber = numberOrNull(changes.sealNumber);
+      container.revision++;
+      return ok({ container, departure: departureView() });
+    }),
     async getWorkspaceState() { return workspace(); },
-    startDeparture: c => command('startDeparture', c, () => {
+    startDeparture: c => command('startDeparture', c, c => {
       if (departure.status === 'active') return invalid('activeDeparture');
       newDeparture();
       return ok(workspace());
@@ -303,9 +452,14 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       return shipment ? { kind: 'found', shipment: structuredClone(shipment), issues: [] } : { kind: 'not_found', spi, allowedAction: 'manual_entry' };
     },
     async evaluate(input) { return structuredClone(evaluate(input)); },
-    saveManual: c => command('saveManual', c, () => {
+    saveManual: c => command('saveManual', c, c => {
       if (!validSpi(c.spi) || c.spi !== c.shipment.spi || shipments.has(c.spi) || c.spi === demoSpi.conflict) return invalid('spi');
-      if (!c.permissionGrounds.operatorConfirmed) return invalid('permissionGrounds');
+      const data = c.shipment;
+      if (departure.status !== 'active') return transferredError();
+      if (!c.permissionGrounds.operatorConfirmed || !manual.basisCode.some(item => item.code === c.permissionGrounds.basisCode)) return invalid('permissionGrounds');
+      if (!manual.origin.some(item => item.code === data.origin) || !manual.kind.some(item => item.code === data.kind) ||
+        !manual.category.some(item => item.code === data.category) || !manual.countryCode.some(item => item.code === data.destination.countryCode) ||
+        !/^\d{6}$/.test(data.destination.postalIndex ?? '')) return invalid('shipment');
       const shipment: Shipment = {
         ...c.shipment, source: 'manual_entry', sourcePermission: 'allowed',
         sourceRevision: 'manual-v1', recordVersion: 1,
@@ -315,7 +469,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       shipments.set(c.spi, structuredClone(shipment));
       return ok({ shipment });
     }),
-    assign: c => command('assign', c, () => {
+    assign: c => command('assign', c, c => {
       if (departure.status !== 'active') return transferredError();
       const previous = memberships.get(c.shipment.spi);
       if (previous) return fail({ code: 'already_assigned', spi: previous.spi, containerSpi: previous.containerSpi, departureId: containers.get(previous.containerSpi)!.departureId });
@@ -343,23 +497,17 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       } else {
         const option = preview.capacityOptions.find(option => option.kind === 'new_tare' && option.tareModel === target.tareModel && option.containerType === target.containerType && option.contentsType === target.contentsType);
         if (!option) return invalid('target');
-        container = {
-          spi: nextNumber(), office, departureId: departure.id, status: 'open', revision: 0,
-          containerDirection: c.pair.containerDirection, manifestDirection: c.pair.manifestDirection,
-          contentsType: option.contentsType, tareModel: option.tareModel, ...tare[option.tareModel],
-          tareNumber: null, sealNumber: null, itemSpis: [], itemCount: 0,
-          calculatedGrossG: option.emptyTareG, measuredGrossG: null, snapshotId: null,
-        };
-        containers.set(container.spi, container);
-        departure.containerSpis.push(container.spi);
+        if (!validNumber(target.tareNumber) || !validNumber(target.sealNumber)) return invalid('tareNumber', 'sealNumber');
+        container = createOpen(c.pair, option.contentsType, option.tareModel, target.tareNumber, target.sealNumber);
       }
       const membership = { spi: c.shipment.spi, containerSpi: container.spi, weightG: c.shipment.weightG, pair: structuredClone(c.pair), planVersion: catalogVersion, assignedAt: time };
       memberships.set(membership.spi, membership);
+      shipments.set(membership.spi, structuredClone(c.shipment));
       syncContainer(container);
       invalidateManifest();
       return ok({ membership, container, departure: departureView() });
     }),
-    remove: c => command('remove', c, () => {
+    remove: c => command('remove', c, c => {
       const result = containerFor(c.containerSpi, c.expectedRevision);
       if (!result.ok) return result;
       const container = result.data;
@@ -369,7 +517,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       invalidateManifest();
       return ok({ container, departure: departureView() });
     }),
-    move: c => command('move', c, () => {
+    move: c => command('move', c, c => {
       const source = containerFor(c.sourceContainerSpi, c.sourceExpectedRevision);
       if (!source.ok) return source;
       const target = containerFor(c.targetContainerSpi, c.targetExpectedRevision);
@@ -391,7 +539,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       invalidateManifest();
       return ok({ membership: item, sourceContainer: a, targetContainer: b, departure: departureView() });
     }),
-    closeContainer: c => command('closeContainer', c, () => {
+    closeContainer: c => command('closeContainer', c, c => {
       const result = containerFor(c.containerSpi, c.expectedRevision);
       if (!result.ok) return result;
       const container = result.data;
@@ -412,12 +560,13 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
         documentGrossG: measured ?? container.calculatedGrossG, catalogVersion,
       };
       closures.set(container.spi, snapshot);
+      closedContents.set(snapshot.snapshotId, structuredClone(contentsOf(snapshot)));
       invalidateManifest();
       const doc = nextDocument('label', container.spi, snapshot.snapshotId);
       const label = reserveDocument({ kind: 'label', document: doc, container: snapshot });
       return ok({ container: snapshot, label, departure: departureView() });
     }),
-    reopenContainer: c => command('reopenContainer', c, () => {
+    reopenContainer: c => command('reopenContainer', c, c => {
       const result = containerFor(c.containerSpi, c.expectedRevision);
       if (!result.ok) return result;
       const container = result.data;
@@ -429,7 +578,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       closures.delete(container.spi);
       return ok({ container, departure: departureView(), supersededDocumentIds: ids, reconciled: false });
     }),
-    ensureManifest: c => command('ensureManifest', c, () => {
+    ensureManifest: c => command('ensureManifest', c, c => {
       if (c.departureId !== departure.id) return invalid('departureId');
       if (departure.status !== 'active') return transferredError();
       if (departure.revision !== c.expectedRevision) return stale('departure', c.expectedRevision, departure.revision);
@@ -445,7 +594,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       departure.currentManifestId = manifest.id;
       return ok({ manifest, departure: departureView() });
     }),
-    generatePdf: c => command('generatePdf', c, async () => {
+    generatePdf: c => command('generatePdf', c, async c => {
       const doc = documents.get(c.documentId);
       if (!doc) return fail({ code: 'document_not_found', documentId: c.documentId });
       if (doc.bytes) return ok({ document: doc.summary, retryable: false });
@@ -470,14 +619,14 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       const doc = documents.get(documentId);
       return doc?.bytes ? ok({ document: structuredClone(doc.summary), bytes: doc.bytes.slice(), mimeType: 'application/pdf' }) : fail({ code: 'document_not_found', documentId });
     },
-    startPrint: c => command('startPrint', c, () => {
+    startPrint: c => command('startPrint', c, c => {
       const doc = documents.get(c.documentId);
       if (!doc?.bytes) return fail({ code: 'document_not_found', documentId: c.documentId });
       const attempt: PrintAttempt = { id: `attempt-${attempts.size + 1}`, documentId: c.documentId, attemptedAt: time, outcome: 'pending' };
       attempts.set(attempt.id, attempt);
       return ok({ attempt, document: doc.summary });
     }),
-    recordPrintResult: c => command('recordPrintResult', c, () => {
+    recordPrintResult: c => command('recordPrintResult', c, c => {
       const attempt = attempts.get(c.attemptId);
       if (!attempt || attempt.outcome !== 'pending') return invalid('attemptId');
       attempt.outcome = c.outcome;
@@ -485,29 +634,36 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
       const owner = documents.get(attempt.documentId)!.departureId;
       return ok({ attempt, departure: archive.get(owner) ?? departureView(), blockingReasons: archive.has(owner) ? [] : blockers() });
     }),
-    confirmReconciliation: c => command('confirmReconciliation', c, () => {
+    confirmReconciliation: c => command('confirmReconciliation', c, c => {
       if (departure.id !== c.departureId) return invalid('departureId');
       if (departure.status !== 'active') return transferredError();
       if (departure.revision !== c.expectedRevision) return stale('departure', c.expectedRevision, departure.revision);
       const reasons = blockers().filter(reason => reason.code !== 'reconciliation_required');
       if (reasons.length) return fail({ code: 'not_ready_to_transfer', departureId: c.departureId, reasons });
       if (!sameIds(c.documentVersionIds, currentDocs().map(d => d.id))) return invalid('documentVersionIds');
+      if (!Number.isSafeInteger(c.countedPlaces) || c.countedPlaces < 0) return invalid('countedPlaces');
+      const expectedPlaces = new Set(departure.containerSpis).size;
+      if (c.countedPlaces !== expectedPlaces) {
+        return fail({ code: 'count_mismatch', expectedPlaces, countedPlaces: c.countedPlaces });
+      }
       departure.reconciled = true;
-      reconciledIds = [...c.documentVersionIds];
-      return ok({ departure: departureView(), reconciledAt: time, documentVersionIds: [...reconciledIds] });
+      reconciliation = { departure: { ...departure }, countedPlaces: c.countedPlaces,
+        reconciledAt: time, documentVersionIds: [...c.documentVersionIds] };
+      return ok({ ...reconciliation, departure: departureView() });
     }),
-    transfer: c => command('transfer', c, () => {
+    transfer: c => command('transfer', c, c => {
       if (departure.id !== c.departureId) return invalid('departureId');
       if (departure.status !== 'active') return transferredError();
       if (departure.revision !== c.expectedRevision) return stale('departure', c.expectedRevision, departure.revision);
       const reasons = blockers();
       if (reasons.length) return fail({ code: 'not_ready_to_transfer', departureId: c.departureId, reasons });
-      if (!sameIds(c.documentVersionIds, reconciledIds)) return invalid('documentVersionIds');
+      if (!departure.currentManifestId) reasons.push({ code: 'missing_manifest' });
+    if (!reconciliation || !sameIds(c.documentVersionIds, reconciliation.documentVersionIds)) return invalid('documentVersionIds');
       departure.status = 'transferred';
       departure.transferredAt = time;
       archive.set(departure.id, structuredClone(departureView()));
       return ok({ departure: departureView(), snapshot: {
-        departureId: departure.id, office, transferredAt: time, containerSpis: [...departure.containerSpis], documentVersionIds: [...reconciledIds],
+        departureId: departure.id, office, transferredAt: time, containerSpis: [...departure.containerSpis], documentVersionIds: [...reconciliation.documentVersionIds],
       } });
     }),
     async searchArchive(query) {
@@ -515,7 +671,7 @@ export function createMockPostalService(options: MockPostalOptions = {}): Postal
         const docs = departureDocuments(departure.id).map(d => d.summary);
         const snapshots = departure.containerSpis.map(spi => closures.get(spi)!);
         const hasContainerFilter = query.containerSpi || query.direction || query.itemSpi || query.tareNumber || query.sealNumber;
-        if (query.dateFrom && query.dateFrom > date || query.dateTo && query.dateTo < date ||
+        if (query.departureId && query.departureId !== departure.id || query.dateFrom && query.dateFrom > date || query.dateTo && query.dateTo < date ||
           query.documentNumber && !docs.some(d => d.number === query.documentNumber)) return [];
         if (hasContainerFilter && !snapshots.some(c =>
           (!query.containerSpi || c.spi === query.containerSpi) &&

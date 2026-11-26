@@ -1,253 +1,148 @@
-# Phase 05.1 — передача интеграции
+# Phase 06 — подключение рабочего PostalService
 
-Аудит выполнен 26.11.2026 после `git fetch origin`. GitLab показал только `main` на `ad24b35`. Локальные `main` и `feature/operator-ui` указывают на тот же единственный коммит. UI находится в рабочем дереве, включая незакоммиченные новые файлы. Доступного ядра или согласованного интерфейса участника №1 нет. Ниже зафиксирован предварительный контракт UI.
+## Точка подключения
 
-## Операции и DTO
+- Интерфейс: [src/contracts/shared/postal-service.ts](../src/contracts/shared/postal-service.ts).
+- Доменные DTO, результаты и ошибки: [src/contracts/shared/types.ts](../src/contracts/shared/types.ts).
+- Публичный импорт: `src/contracts/shared` через [index.ts](../src/contracts/shared/index.ts).
+- Точка подключения: переменная `postalService` в [src/main.tsx](../src/main.tsx). Один экземпляр передаётся в `SharedPostalAdapter` для всех пяти разделов. В приложении сейчас работает общий мок.
 
-Типы определены в `src/contracts/PostalService.ts`, `Documents.ts` и `Dispatch.ts`. Все методы асинхронны. «1» — участник №1 (рабочее ядро и хранилище), «2» — участник №2 (UI, PDF, Print Manager, вывоз и архив). При «1+2» участник №1 предоставляет транзакции, участник №2 ведёт пользовательский сценарий.
-
-| Операция | Вход → результат и DTO | Ошибки / варианты отказа | Зависимости и сохранение | Владелец |
-|---|---|---|---|---|
-| `lookup` | `rawSpi` → `Lookup` с `Shipment` или ID ёмкости | `invalid_format`, `not_found`, `source_conflict`, `source_unavailable`, `already_assigned` | Нормализация, источники, текущий состав. Чтение | 1 |
-| `evaluate` | `Shipment`, `Route?` → `Evaluation` с маршрутами, кандидатами и опциональным `previewId` | `blocked`, `no_route`; при неоднозначности нужен выбор маршрута | Правила допуска и совместимости. Оценка временная либо хранится с TTL до записи | 1 |
-| `saveManual` | `Shipment`, основание → `Lookup` | Варианты `Lookup`; сейчас ошибка валидации выбрасывается | Уникальность ШИ и запись ручного источника. Постоянно | 1 |
-| `assign` | `Assignment`: ID команды, `previewId`, существующая ёмкость с ревизией или `ContainerDraft` → `AssignmentResult / Operation` | `ContainerError` | Правила оценки и остаток массы. Постоянно: состав, масса, операция, квитанция | 1 |
-| `getContainerCatalog` ★ | Без входа → массивы `TareModel`, `Route`, видов вложений | Типизированного отказа нет | Справочники и их версии. Чтение | 1 |
-| `listContainers` ★ | Без входа → `Container[]` | Типизированного отказа нет | Реестр ОПС, в моках включает исторические записи. Чтение | 1 |
-| `getContainer` ★ | ШИ → `ContainerDetail`: ёмкость, состав, опциональный снимок | `undefined` | Реестр, состав, снимки. Чтение | 1 |
-| `getTransferCandidates` ★ | ШИ источника и отправления → `ContainerCandidate[]` | Пустой массив при недоступной ситуации; отдельные причины у кандидатов | Состав, совместимость, ревизии и массы. Чтение | 1 |
-| `changeContainer` ★ | `ContainerCommand`: `create/update/remove/move/close/reopen` → `ContainerResult`, деталь, опционально цель или последствия | `ContainerError` | Справочники, состав, ревизии, снимки; закрытие и переоткрытие затрагивают документы. Постоянно | 1+2 |
-| `listOperations` ★ | Без входа → `Operation[]` | Типизированного отказа нет | Журнал успешных вложений. Чтение | 1 |
-| `getDocuments` ★ | ШИ для необязательного дополнительного ярлыка → `DocumentSet` | Типизированного отказа нет | Состав текущего вывоза, версии и попытки. Чтение | 1+2 |
-| `ensureManifest` | Без входа → `DocumentResult<DocumentVersion>` | `not_ready` | Активный вывоз, все снимки закрытия. Постоянно: снимок ф.23а и версия | 1+2 |
-| `generatePdf` | ID версии → `DocumentResult<DocumentVersion>` | `not_found`, `superseded`, `generation_failed` | `PdfSource`, локальный PDF Engine. Постоянно: состояние генерации и PDF | 2+1 |
-| `getPdf` | ID версии → `DocumentResult<Uint8Array>` | `not_found`, `not_ready` | Байты по ID версии, включая заменённые. Чтение | 1+2 |
-| `startPrint` | ID версии → `DocumentResult<PrintAttempt>` | `not_found`, `superseded`, `not_ready` | Сохранённый PDF, проверка допустимости версии. Постоянно: попытка | 2+1 |
-| `recordPrintResult` | ID попытки, `confirmed/cancelled/failed`, причина? → `DocumentResult<PrintAttempt>` | `not_found`, `print_finalized` | Попытка, версия и готовность. Постоянно: исход и время | 2+1 |
-| `getDeparture` ★ | Без входа → `Departure` с токеном, местами и блокировками | Типизированного отказа нет | Активный вывоз, состав, PDF, попытки и сверка. Чтение | 1+2 |
-| `confirmReconciliation` | ID команды, токен, фактическое число мест → `DepartureResult` | `DepartureError`¹ | Текущий состав и версии, готовность, явное число мест. Постоянно | 1+2 |
-| `transfer` | ID команды, токен → `DepartureResult` | `DepartureError`¹ | Сверка и повторная проверка готовности. Постоянно: снимок, статусы, квитанция | 1+2 |
-| `createDeparture` ★ | ID команды, ID прежнего вывоза → `DepartureResult` | `DepartureError`¹ | Статус прежнего вывоза, счётчик и активный вывоз. Постоянно | 1+2 |
-| `searchArchive` | `ArchiveQuery`: ключ, текст, направления и даты → `ArchiveResults` | Типизированного отказа нет | Неизменяемые снимки и их документы. Чтение с включительными датами Europe/Moscow | 1+2 |
-| `getArchiveDetail` ★ | ID вывоза → `ArchiveDetail`: `TransferSnapshot` и списки версий | `undefined` | Снимок передачи, версии, попытки. Чтение | 1+2 |
-| `getArchiveForContainer` ★ | ШИ ёмкости → ID вывоза | `undefined` | Связь ёмкости со снимком передачи. Чтение | 1+2 |
-
-★ Конкретизация предварительно предложенного метода или расширение начального набора команд. `changeContainer` также объединяет исходные `remove`, `move`, `closeContainer`, `reopenContainer` и добавляет `create/update`. Первоначально предложенные `getWorkspace` и `getCatalogs` отдельно не реализованы. Контекст ОПС берётся из `getDeparture`, справочник тары и маршрутов — из `getContainerCatalog`. Альтернатива `Assignment.create` объединяет создание и вложение.
-
-`ContainerError`: `stale_state`, `already_assigned`, `capacity_exceeded`, `incompatible`, `command_id_conflict`, `invalid_fields`, `closed`, `departure_transferred`, `empty_container`, `measurement_out_of_range`. ¹ `DepartureError` здесь обозначает ветку отказа `DepartureResult`: `not_ready`, `stale_state`, `count_mismatch`, `already_transferred`, `command_id_conflict`. Таблица перечисляет максимальный тип для операций с общим результатом. Детали смысла кодов и UI-сценариев остаются в [Integration_Contract.md](Integration_Contract.md).
-
-## Подключение к общему хранилищу
-
-Все изменения состояния мока теряются при перезагрузке. Исходный демонстрационный набор загружается заново. Ниже указаны логические записи общего хранилища, а физическую схему IndexedDB определяет участник №1.
-
-| Данные | Владелец записи и требования |
-|---|---|
-| Отправления, исходные данные и ручные регистрации | Реестр по нормализованному ШИ с источником, ревизией и основанием допуска. Ручное сохранение не должно дублировать существующую запись |
-| Ёмкости, тара, пломба, брутто, состав и история | Запись ёмкости с ревизией и отдельное уникальное активное членство по ШИ. Обновлять массу, членство и журнал одной транзакцией; перенос проверяет обе ревизии |
-| Вывоз, активный указатель, счётчики номеров | Вывоз с ОПС, статусом, составом и монотонной ревизией. Атомарно выделять номера. Сохранять старые вывозы после смены активного |
-| Снимки закрытия, ф.23а и передачи | Неизменяемые записи по ID, сохраняются при последующих изменениях. Снимок передачи фиксирует ID снимков и ID версий документов |
-| Версии, PDF-байты, попытки | Уникальные `owner + version` и активный указатель на версию. PDF как Blob/байты по ID версии. Попытки печати отдельно по ID с неизменяемым конечным исходом |
-| Сверка и архив | Хранить подтверждение оператора, число мест, ревизию и точный набор версий. Архив выводить из снимков; индексировать связи ШИ/документа/вывоза и дату передачи. Поиск по вложениям, таре, пломбе и направлениям |
-| Квитанции команд и предварительные оценки | Для команд ключ из области и ID, канонический отпечаток запроса и результат. Для `previewId` согласовать TTL, ревизии источника, плана, вывоза и справочников. Временные оценки могут заново вычисляться после перезагрузки |
-
-## Транзакционные границы
-
-| Операция и вход | Сверяемые версии и записи | Результат, отказ и повтор |
-|---|---|---|
-| Закрытие и резервирование ярлыка: ШИ, брутто?, ID команды | Ревизия открытой ёмкости, состав, справочник и владелец версии | Одним commit: закрытие, снимок, pending-версия, квитанция. Отказ не оставляет снимок/версию. Повтор возвращает исходное закрытие |
-| Выпуск ф.23а: вывоз и набор закрытых мест | Ревизия вывоза, уникальные ШИ и точные ID снимков | Резервировать номер и pending-версию на набор. Повтор того же набора возвращает прежнюю версию. При открытом месте ничего не создаётся |
-| Сохранение PDF: ID версии, снимок и байты | Сравнение актуального указателя, ID снимка и разрешённого состояния генерации | Рендер вне транзакции. Короткий CAS сохраняет PDF и статус вместе. Устаревший результат отклоняется. Повтор сохранённого PDF возвращает те же байты |
-| Начало/исход печати: ID версии или попытки, исход и причина | Выпущенный PDF, допустимость повторной печати, ожидаемый статус `pending` | Создание незавершённой попытки и её финализация атомарны. Повтор финального исхода идемпотентен, конфликт исходов отклоняется. Поздняя запись старой версии остаётся в истории |
-| Переоткрытие/изменение состава и сброс сверки: команда и ревизия | Статусы и ревизии ёмкости/вывоза, актуальные указатели документов | Вместе обновить состав или статус, заменить затронутые версии, обнулить сверку и записать квитанцию. Остальные ярлыки и старые PDF сохраняются |
-| Сверка: ID команды, токен, число мест | Ревизии вывоза и ёмкостей, ID актуальных версий, подтверждённые попытки | Сохранить сверку только для совпадающего набора и числа мест. Несовпадение оставляет готовность к передаче выключенной |
-| Передача: ID команды и токен | В одной read-write транзакции проверить свежую сверку, состав, актуальность и печать документов | Зафиксировать время, снимок и все статусы, записать квитанцию. Ошибка не оставляет частичной передачи. Повтор той же команды возвращает тот же снимок |
-| Новый вывоз: ID команды и ID прежнего | Проверить активный указатель, состояние `transferred` и счётчик | Атомарно выделить ID и сменить указатель; сбой сохраняет прежний указатель. Повтор не создаёт второй вывоз |
-
-## Блокирующие решения и порядок подключения
-
-1. Участник №1 публикует ветку или commit SHA с рабочим контрактом и версией схемы. Сопоставить реальные DTO с таблицей и подтвердить право адаптера преобразовывать формы и результаты. До этого несовместимости ниже относятся к мок-границам, а сравнение с реальным ядром невозможно.
-2. Согласовать стабильные ID, нормализацию ШИ, серверную/доменную валидацию входного `Shipment`, ревизии источника и TTL оценки. Сейчас мок использует локальный счётчик `previewId`, принимает часть данных из формы и не получает ID команды для ручного сохранения. Уточнить типизированный отказ и строгие правила повторов. UI пока создаёт новый ID при новом нажатии, поэтому повтор после неопределённого результата требует согласованного правила сохранения исходного ключа.
-3. Согласовать кто выделяет номера, кто хранит версии и байты, как реализуется CAS, какая версия считается пригодной для архивной печати и как UI узнаёт об изменениях из другой вкладки. Сейчас нет подписки, глобального контекста нескольких ОПС, рабочего справочника и правил комплектования вывоза. ОПС в активном UI получен из вывоза, в архиве — из снимка. Для нескольких ОПС желательно явное поле ОПС у версии документа или идентифицированный контекст рабочего места.
-4. Реализовать один рабочий адаптер интерфейса `PostalService` поверх общего ядра и заменить внедрение в `src/main.tsx`. Сохранить демонстрационный адаптер для тестов. PDF Engine принимает `PdfSource` и версию. Адаптер подаёт снимок и сохраняет результат через CAS. Print Manager читает PDF и регистрирует результат через интерфейс.
-5. Прогнать на рабочем адаптере маршрутизацию, дубли и отклонения, перезагрузку, две вкладки и сбои транзакций, затем весь путь до архивной перепечати. Сверить официальные формы и физическую печать отдельно.
-
-## Первый MR
-
-Включить исходники, контракты, тесты, lockfile, конфигурацию, инструкции и документацию. Локальные SVG — текстовые эталоны V5 и C03e; их можно отправить отдельным коммитом, если приняты командой в состав исходников. Единственный намеренный бинарный ресурс — Onest TTF с OFL, необходимый локальному PDF Engine. Исключить сборку, зависимости, отчёты, скриншоты, тестовые PDF, локальный конфиг и секреты.
-
-Логические коммиты: (1) конфигурация и базовый UI/контракт, (2) обработка и ёмкости, (3) документы/PDF/печать и лицензия, (4) вывоз/архив и UX, (5) тесты интеграционных границ, проверка дополнительных браузеров и документация. Каждый коммит группировать вместе с относящимися тестами. Публикация и сравнение с ядром остаются отдельными действиями после согласования.
-
-## Дополнение Phase 05. Поставка участника №1
-
-Получен `Пакет для участника 2.zip` с контрактом и мок-сервисом версии 0.1.0. Рабочего ядра и IndexedDB в поставке нет. Сопоставление фактических DTO и отсутствующих операций см. в [Integration_Contract.md](Integration_Contract.md#phase-05-общий-пакет-участника-1). Предложенный ранее внутренний интерфейс UI сохранён, а внешняя граница реализована на общем контракте. Для подключаемого ядра меняется только экземпляр `SharedService`, который передаётся в `SharedPostalAdapter`.
-
-По умолчанию активен прежний мок с полным набором интерфейсных операций. `?postal=shared` включает общий пакет, `?postal=shared-pdf-retry` — тот же пакет с первой неуспешной генерацией PDF. В обоих новых вариантах используется наш рендерер, а не встроенный PDF пакета. Проверки на общем моке не заменяют приёмку реального ядра. До переключения режима по умолчанию нужно согласовать отсутствующие операции и поле счёта, затем проверить IndexedDB, устойчивые повторы при перезагрузке и синхронизацию вкладок.
-
-## Phase 05.2 — предложения к общему интерфейсу
-
-Ниже проект расширения для обсуждения. Он не добавлен в файлы поставки. Предполагается, что типы с префиксом `Shared` ссылаются на типы участника №1.
+Пример подключения после добавления ядра участника №1. Имя фабрики и её путь в примере условны.
 
 ```ts
-interface PostalServiceExtensions {
-  createContainer(command: {
-    commandId: string;
-    departureId: string;
-    expectedDepartureRevision: number;
-    pair: Shared.DirectionPair;
-    details: Shared.ContainerClosureDetails;
-  }): Promise<Shared.CommandResult<Shared.ContainerMutationResult>>;
+import type { PostalService } from './contracts/shared';
+import { renderSharedPdf } from './application/shared/projections';
+import { SharedPostalAdapter } from './application/shared/SharedPostalAdapter';
 
-  updateOpenContainer(command: {
-    commandId: string;
-    containerSpi: string;
-    expectedRevision: number;
-    tareNumber?: string | null;
-    sealNumber?: string | null;
-  }): Promise<Shared.CommandResult<Shared.ContainerMutationResult>>;
-
-  getCatalogs(query: { office: string }): Promise<{
-    version: string;
-    shipmentKinds: Array<{ code: Shared.ShipmentKind; label: string }>;
-    categories: Array<{ code: Shared.MailCategory; label: string }>;
-    origins: Array<{ code: Shared.Origin; label: string }>;
-    transportModes: Array<{ code: Shared.TransportMode; label: string }>;
-    ranks: Array<{ code: Shared.MailRank; label: string }>;
-    countries: Array<{ code: string; label: string }>;
-    manualGrounds: Array<{ code: Shared.ManualPermissionGrounds['basisCode']; label: string }>;
-    tares: Array<{ code: Shared.TareModel; containerType: Shared.ContainerType; emptyTareG: number; maxGrossG: number }>;
-  }>;
-
-  getContainerContents(query: { containerSpi: string; snapshotId?: string }): Promise<{
-    container: Shared.ContainerView | Shared.ClosedContainerSnapshot;
-    items: Array<{ membership: Shared.Membership; shipment: Shared.Shipment }>;
-  } | null>;
-
-  getArchiveDetail(query: { departureId: string }): Promise<Shared.ArchiveEntry | null>;
-
-  confirmReconciliation(command: Shared.ConfirmReconciliationCommand & {
-    countedPlaces: number;
-  }): Promise<Shared.CommandResult<Shared.ReconciliationResult & {
-    countedPlaces: number;
-  }>>;
-}
+const postalService: PostalService = createProductionPostalService({ renderPdf: renderSharedPdf });
+const service = new SharedPostalAdapter(postalService);
 ```
 
-Сверку предлагается сохранять вместе с фактическим числом, ID версий документов и ревизией. Передачу выполнять атомарно относительно той же сверки. Для исторического состава нужен неизменяемый снимок, чтобы запрос по `snapshotId` не возвращал поздние правки. Пока справочник не предоставлен, форма ручной регистрации ограничена подтверждёнными значениями демонабора. В общем режиме создание выполняется вместе с вложением, а реквизиты сохраняются при закрытии.
-
-### Подготовка MR
-
-Предлагаемый порядок локальных коммитов: (1) исходный UI и прежний мок, (2) неизменённый контракт и адаптер участника №1, (3) UX-008 и тесты обоих режимов, (4) локальный сканер и контрольный Code 128, (5) документация и итоговые проверки. В MR включить lockfile, E2E и намеренный SVG для печати контрольного штрихкода. Исключить зависимости, сборку, результаты тестов, локальные настройки, профили браузеров и секреты. Публикация остаётся отдельным действием.
-
-## Phase 05.3. Передача ветки и фиксация границ
-
-**Согласовано концептуально.** Участник №1 подтвердил создание пустой открытой ёмкости и возможность её удаления, справочники с версией активного вывоза, сохранение реквизитов открытой ёмкости с ревизией, сравнение количества физических мест на стороне сервиса и атомарную запись изменений, счётчиков и квитанции. Общий API пока зафиксирован на файлах поставки 0.1.0 в `src/contracts/shared/`. Рабочее ядро IndexedDB и импорт XLSX ещё отсутствуют. Сигнатуры ниже остаются предложениями.
-
-### Фактические вызовы и разница режимов
-
-| Экран и исходник | Вызов сейчас | Общий режим и требование |
-| --- | --- | --- |
-| Создание из реестра, `src/ui/pages/containers/Containers.tsx` и `src/ui/components/ContainerForm.tsx` | `changeContainer({ type: 'create', commandId, draft })`; форма передаёт направления, вид вложения, ID модели и необязательные номера. Переход по `result.detail.container.spi` | `capabilities.standaloneCreate === false`. Создание при вложении остаётся атомарным через `assign.target.kind = 'new'`. Отдельная команда нужна только для пустой ёмкости |
-| Реквизиты, `src/ui/pages/containers/ContainerCard.tsx` | `changeContainer({ type: 'update', commandId, spi, revision, tareNumber, sealNumber })` | `capabilities.editOpenContainer === false`. Номера передаются при `closeContainer` вместе с моделью и видами. Измеренное брутто вводится при закрытии |
-| Ручная карточка и подбор, `src/ui/pages/processing/Processing.tsx`, `src/contracts/ManualRegistration.ts` | `saveManual(ManualRegistration)`, `evaluate(shipment, selectedRoute?)`, `getContainerCatalog()` | В форме ограниченный список кодов. Для нового вложения адаптер использует только `capacityOptions.new_tare` из результата конкретной оценки |
-| Сверка и передача, `src/ui/pages/dispatch/Dispatch.tsx` | `confirmReconciliation({ commandId, token, countedPlaces })` и `transfer({ commandId, token })` | Адаптер извлекает ID, ожидаемую ревизию и актуальные версии. Число мест сейчас сравнивается в адаптере, в общем мок-сервисе оно не сохраняется |
-| Карточка, документы, архив, `src/application/shared/SharedPostalAdapter.ts` | Проекции `getWorkspaceState()` и `searchArchive(query)`. `getPdf(documentId)` читает сохранённые байты | Состав из общего пакета содержит ШИ. Полные карточки доступны только для отправлений, полученных в текущей сессии. Для остальных UI показывает ШИ без вымышленных реквизитов |
-
-### Уточнённые сигнатуры для согласования
-
-`Shared` — типы неизменённого общего пакета. Для отказов ниже `Result<T, E>` означает штатную обёртку общего сервиса с дополнительным кодом только в указанной операции.
+## Сигнатуры
 
 ```ts
-type Result<T, E = never> =
-  | { ok: true; data: T }
-  | { ok: false; error: Shared.PostalServiceError | E };
+createContainer(command: CreateContainerCommand): Promise<CommandResult<ContainerDetailsResult>>;
+discardEmptyContainer(command: ContainerRevisionCommand): Promise<CommandResult<DiscardEmptyContainerResult>>;
+getCatalogs(): Promise<PostalCatalogs>;
+updateContainerDetails(command: UpdateContainerDetailsCommand): Promise<CommandResult<ContainerDetailsResult>>;
+confirmReconciliation(command: ConfirmReconciliationCommand): Promise<CommandResult<ReconciliationResult>>;
+getContainerContents(query: { containerSpi: string; snapshotId?: string }): Promise<ContainerContents | undefined>;
+searchArchive(query: ArchiveQuery): Promise<ArchiveSearchResult>; // ArchiveQuery.departureId?: string
+```
 
-type CatalogOption<C extends string> = { code: C; label: string };
-
-interface VersionedCatalogs {
-  office: string;
+```ts
+interface CreateContainerCommand {
+  commandId: string;
   departureId: string;
-  version: string;
-  shipmentKinds: CatalogOption<Shared.ShipmentKind>[];
-  categories: CatalogOption<Shared.MailCategory>[];
-  origins: CatalogOption<Shared.Origin>[];
-  transportModes: CatalogOption<Shared.TransportMode>[];
-  ranks: CatalogOption<Shared.MailRank>[];
-  countries: CatalogOption<string>[];
-  manualGrounds: CatalogOption<Shared.ManualPermissionGrounds['basisCode']>[];
-  contentsTypes: CatalogOption<Shared.ContentsType>[];
-  containerTypes: CatalogOption<Shared.ContainerType>[];
-  tares: Array<CatalogOption<Shared.TareModel> & {
-    containerType: Shared.ContainerType;
-    emptyTareG: number;
-    maxGrossG: number;
-    requirements?: { tareNumberRequired: boolean; sealNumberRequired: boolean };
-  }>;
-  directionPairs: Shared.DirectionPair[];
+  expectedDepartureRevision: number;
+  pair: DirectionPair; // { containerDirection: string; manifestDirection: string; sourceRows: number[] }
+  contentsType: ContentsType;
+  containerType: ContainerType;
+  tareModel: TareModel;
+  tareNumber?: string | null;
+  sealNumber?: string | null;
 }
 
-interface ProposedPostalService {
-  createContainer(command: {
-    commandId: string;
-    departureId: string;
-    expectedDepartureRevision: number;
-    pair: Shared.DirectionPair;
-    contentsType: Shared.ContentsType;
-    containerType: Shared.ContainerType;
-    tareModel: Shared.TareModel;
-    tareNumber?: string | null;
-    sealNumber?: string | null;
-  }): Promise<Result<Shared.ContainerMutationResult>>;
-
-  updateContainerDetails(command: {
-    commandId: string;
-    containerSpi: string;
-    expectedRevision: number;
-    changes: { tareNumber?: string | null; sealNumber?: string | null };
-  }): Promise<Result<Shared.ContainerMutationResult>>;
-
-  getCatalogs(query: {
-    office: string;
-    departureId: string;
-  }): Promise<VersionedCatalogs>;
-
-  confirmReconciliation(command: Shared.ConfirmReconciliationCommand & {
-    countedPlaces: number;
-  }): Promise<Result<Shared.ReconciliationResult & { countedPlaces: number }, {
-    code: 'count_mismatch';
-    expectedPlaces: number;
-    countedPlaces: number;
-  }>>;
+interface ContainerRevisionCommand {
+  commandId: string;
+  containerSpi: string;
+  expectedRevision: number;
 }
+
+interface UpdateContainerDetailsCommand extends ContainerRevisionCommand {
+  changes: { tareNumber?: string | null; sealNumber?: string | null };
+}
+
+interface ConfirmReconciliationCommand {
+  countedPlaces: number;
+  commandId: string;
+  departureId: string;
+  expectedRevision: number;
+  documentVersionIds: string[];
+}
+
+type CommandResult<T> = { ok: true; data: T } | { ok: false; error: PostalServiceError };
 ```
 
-`ContainerMutationResult` даёт полные `ContainerView` и `DepartureSummary`, в том числе ШИ и ревизию для открытия карточки. Для `changes` отсутствие поля означает «не менять», `null` означает «очистить». Направления, модель и вид вложения исключены из предложенного patch. Участнику №1 нужно утвердить, можно ли менять номера тары и пломбы у открытой ёмкости после вложения, и какой код выдавать при запрещённой правке. Пересмотр модели или маршрута требует отдельной операции и повторной проверки состава.
+Результат создания или изменения содержит `{ container: ContainerView, departure: DepartureSummary }`. Результат удаления содержит `{ containerSpi: string, departure: DepartureSummary }`. Результат сверки содержит `{ countedPlaces: number, departure: DepartureSummary, reconciledAt: string, documentVersionIds: string[] }`. Ревизия сверенного состава находится в `departure.revision`.
 
-**Удаление пустой ёмкости.** В предоставленном интерфейсе, мок-сервисе, обоих файлах verify и видимых ветках отсутствует `discardEmptyContainer`. Проверить фактическую сигнатуру пока нельзя. Чтобы подключить её безопасно, нужна поставка операции с ID команды, ШИ и ожидаемой ревизией. Сервис должен одновременно проверить открытую и пустую ёмкость в активном вывозе, исключить её из состава вывоза, вернуть актуальную ревизию и записать квитанцию. Повтор команды возвращает прежний результат. UI до поставки её не вызывает.
+## Вызовы и обработка ошибок
 
-### Справочные значения
+**Создание пустой ёмкости.** [Containers.tsx](../src/ui/pages/containers/Containers.tsx) вызывает `changeContainer({type:'create', draft, commandId})` после выбора пары и тары в [ContainerForm.tsx](../src/ui/components/ContainerForm.tsx). [SharedPostalAdapter.ts](../src/application/shared/SharedPostalAdapter.ts) формирует команду из полей формы, справочника и ревизии вывоза, загруженной при открытии формы.
 
-`VersionedCatalogs` предлагается привязать к `{ office, departureId, version }`. Для перечислений достаточно массива `{ code, label }`. Столбец «Контракт» указывает, где код уже есть, даже когда метода выдачи справочника пока нет.
+```ts
+const result = await postalService.createContainer({
+  commandId: 'c01-create', departureId: 'ВЫВ-0001', expectedDepartureRevision: 0,
+  pair: { containerDirection: '101761', manifestDirection: '108970', sourceRows: [4781] },
+  contentsType: 'registered', containerType: 'box', tareModel: 'box_standard',
+  tareNumber: 'T-17', sealNumber: null,
+});
+if (result.ok) openCard(result.data.container.spi);
+```
 
-| Поле / текущий тип | Текущий источник | Контракт | Экран | Представление для согласования |
-| --- | --- | --- | --- | --- |
-| Вид отправления, `ShipmentKind` | `manualCatalog.kind`, подписи `projections.ts` | `Shipment.kind` | Обработка, ручная форма, состав | Коды и подписи из справочника ОПС |
-| Категория, `MailCategory` | `manualCatalog.category`, подписи адаптера | `Shipment.category` | Обработка, ручная форма, состав | Коды и подписи; связь с видом только при фактическом правиле ядра |
-| Происхождение, `Origin` | `manualCatalog.origin` и перевод DTO | `Shipment.origin` | Обработка, ручная форма | Коды и подписи |
-| Пересылка, `TransportMode` | DTO и подписи `projections.ts` | `Shipment.transport` | Карточка отправления | Коды и подписи |
-| Разряд, `MailRank` | DTO и подписи `projections.ts` | `Shipment.rank` | Карточка отправления | Коды и подписи |
-| Страна, строковый код | Демо `643` в `manualCatalog` | `Destination.countryCode` | Ручная форма | Коды, подписи и правила формата индекса для страны |
-| Основание допуска, `ManualPermissionGrounds['basisCode']` | Единственное подтверждённое демооснование | `SaveManualCommand.permissionGrounds` | Ручная форма | Коды, подписи и политика применимости; подтверждение оператором отдельно |
-| Вид вложения, `ContentsType` | Решение сервиса в `capacityOptions`; старый мок использует свои коды | `ContainerView.contentsType`, `CapacityOption` | Создание, карточка, подбор | Общие коды и подписи |
-| Вид ёмкости, `ContainerType` | `ContainerView`, `capacityOptions`, подписи адаптера | `ContainerType` | Создание, реестр, карточка | Коды и подписи |
-| Модель тары, `TareModel` | Только допустимые варианты оценки в общем режиме | `TareModel`, `CapacityOption` | Создание и закрытие | `{code,label,containerType}` с привязкой к виду |
-| Направления, `DirectionPair` | Оценка и активный план, в старом режиме демосправочник | `containerDirection`, `manifestDirection`, `sourceRows` | Создание, обработка, перенос | Разрешённые пары с версией плана, без произвольного скрещивания |
-| Совместимость | Текущий результат `evaluate` и проверка мутации | `capacityOptions`, `incompatible_container` | Подбор, перенос, создание | При необходимости показывать ограничения для конкретного действия. Ядро остаётся источником решения |
-| Масса пустой тары и предел, целые граммы | Модель в DTO и варианты оценки | `emptyTareG`, `maxGrossG` | Форма, карточка, подбор | Параметры модели в версии каталога; предел в оценке учитывает контекст |
-| Требования к реквизитам | В текущем UI номера необязательны | Номера поддержаны, правил обязательности нет | Создание, редактирование, закрытие | По модели и действию — обязательность либо применимость, если такие правила подтвердит ядро |
+Пример успешного ответа, показаны поля для навигации и контроля состояния: `{ ok: true, data: { container: { spi: '2611301140000001', revision: 0, status: 'open', itemSpis: [] }, departure: { id: 'ВЫВ-0001', revision: 1, containerSpis: ['2611301140000001'] } } }`. Отклонения: `validation_error` для полей, пары и модели, `departure_transferred`, `stale_state`, `command_id_conflict`. Форма показывает ошибку и сохраняет ввод. В обработке `assign` с `target.kind: 'new'` по-прежнему атомарно создаёт ёмкость с первым вложением. Новая цель принимает необязательные `tareNumber` и `sealNumber`, чтобы сохранить поля этой формы.
 
-### Чтение, PDF и транзакции
+**Удаление пустой ёмкости.** После подтверждения в [ContainerCard.tsx](../src/ui/pages/containers/ContainerCard.tsx) адаптер вызывает:
 
-- `getWorkspaceState` уже покрывает активный вывоз, реестр, состояние документов и попытки печати. `searchArchive` покрывает закрытые снимки, связанные версии и попытки. Отдельные запросы для этих списков не требуются. Для полного состава достаточно расширить существующий DTO записями `{membership, shipment}` или, если это тяжёлый ответ, выдавать их по `containerSpi` и необязательному `snapshotId`. Для прямой архивной ссылки предпочтительно добавить `departureId?: string` в `ArchiveQuery`, сохранив форму ответа. Текущий перебор результата допустим для мока.
-- `src/application/shared/projections.ts#renderSharedPdf` и `src/documents/generatePdf.ts` используют неизменяемый `DocumentRenderInput`. Нужны обязательные ID и номер версии, вид, владелец и ID снимка. Ярлык использует ШИ, ОПС, направления, брутто для документа, вид и модель тары, количество вложений. Ф.23а дополнительно требует дату и набор отдельных физических мест на момент резервирования версии. Генерация вне транзакции, сохранение байтов — через CAS по актуальной версии и снимку. Повторная печать читает существующий `getPdf` и добавляет попытку к той же версии.
-- На стороне IndexedDB изменения, счётчики и квитанция фиксируются одной read-write транзакцией. Квитанция хранит область команды и канонический отпечаток тела. Проверки ревизий, активного вывоза и пустоты выполняются до мутации внутри той же транзакции. При сверке сохраняются фактическое и ожидаемое числа, ревизия и точный набор версий; `count_mismatch` возвращает числа без подтверждения. Передача перепроверяет сохранённую сверку, состав, актуальные версии и печать.
-- Открытые вопросы: получить фактический контракт `discardEmptyContainer`; утвердить правила изменения реквизитов после вложения; определить источник и версию справочников и политики международного адреса; выбрать форму чтения состава; согласовать обязательные метаданные документа и формат кодов ошибок. До этого прежний мок остаётся режимом по умолчанию.
+```ts
+await postalService.discardEmptyContainer({
+  commandId: 'c03-discard', containerSpi: '2611301140000001', expectedRevision: 0,
+});
+```
+
+Пример ответа: `{ ok: true, data: { containerSpi: '2611301140000001', departure } }`, где `departure.containerSpis` больше не содержит ШИ, а ревизия увеличена. UI открывает реестр. Операция действует только для открытой пустой ёмкости активного вывоза. `container_not_empty` содержит `containerSpi`, закрытая возвращает `incompatible_container` с `reasons: ['status']`, переданная возвращает `departure_transferred`. Для отсутствующего ШИ возвращается `validation_error` с `fields: ['containerSpi']`. При `stale_state` UI перечитывает карточку. Повтор идентичной команды возвращает прежний ответ, даже когда место уже удалено. Исторические снимки и комплекты сохраняются. Этого метода не было в предоставленной версии пакета. Участнику №1 требуется проверить совместимость сигнатуры и кодов со своим ядром.
+
+**Версионированные справочники.** `await postalService.getCatalogs()` возвращает, например, `{ version: 'demo-v1', departureId: 'ВЫВ-0001', directions, tareModels, manual, transport, ranks }`. В модели тары есть код вида и модели, пустая масса, предел брутто, поддерживаемые коды вложения и признаки обязательности номеров. `manual` возвращает пары `{code,label}` для происхождения, вида, категории, страны и основания допуска. В [Processing.tsx](../src/ui/pages/processing/Processing.tsx) ручная регистрация читает эти варианты и передаёт выбранные коды. Текущая форма правки карточки меняет только индекс. `evaluate` пересчитывает маршрут по плану сервиса. `ContainerForm` использует справочник для независимого создания и пересекает его с новыми моделями из `evaluate.capacityOptions` при создании с вложением. `ContainerCard` применяет требования модели при редактировании реквизитов. Прежнее `evaluate` возвращало варианты для одного отправления и не покрывало формы. Типизированных отказов запроса нет. Ошибка чтения обрабатывается как ошибка загрузки.
+
+**Изменение реквизитов.** В [ContainerCard.tsx](../src/ui/pages/containers/ContainerCard.tsx) можно сохранить открытое место с вложениями:
+
+```ts
+await postalService.updateContainerDetails({
+  commandId: 'c03-edit', containerSpi: '2611301140000001', expectedRevision: 1,
+  changes: { tareNumber: 'T-17', sealNumber: 'PL-100' },
+});
+```
+
+Успех возвращает ту же ёмкость с сохранёнными номерами, составом и новой ревизией, например `data.container = { spi: '2611301140000001', tareNumber: 'T-17', sealNumber: 'PL-100', itemSpis: ['IN261116000001'], revision: 2, … }`. Отсутствующее поле сохраняет прежнее значение, `null` или пустая строка очищает необязательный номер. Мок разрешает только эти два поля даже в пустой ёмкости. Пара направлений, вид вложения, модель, вид и массы тары недоступны для изменения без согласованной проверки состава и массы. Закрытая и переданная ёмкости отклоняются аналогично удалению, лишние поля дают `validation_error`. При `stale_state` карточка обновляется, введённые значения остаются в открытой форме для проверки оператором.
+
+**Сверка мест.** [Dispatch.tsx](../src/ui/pages/dispatch/Dispatch.tsx) передаёт ввод оператора и токен показанного вывоза в адаптер. Пример команды ядру:
+
+```ts
+await postalService.confirmReconciliation({
+  commandId: 'dispatch-count', departureId: 'ВЫВ-0001', expectedRevision: 4,
+  documentVersionIds: ['label-2611301140000001-v1', 'label-2611301140000002-v1', 'f23a-2611301140000101-v1'],
+  countedPlaces: 2,
+});
+```
+
+Успех: `{ ok: true, data: { departure, countedPlaces: 2, reconciledAt: '2026-11-30T09:12:00Z', documentVersionIds } }`. Мок считает уникальные ШИ физических ёмкостей. При вводе 3 для этого же комплекта новый запрос возвращает:
+
+```ts
+{ ok: false, error: { code: 'count_mismatch', expectedPlaces: 2, countedPlaces: 3 } }
+```
+
+UI показывает оба числа. Отрицательное или дробное значение и неактуальный набор ID версий дают `validation_error`. Устаревшая ревизия даёт `stale_state`, неготовый комплект — `not_ready_to_transfer` с причинами. Сохранённая сверка содержит количество, ревизию и актуальные ID. Изменение состава или замена комплекта её сбрасывают. Передача повторно проверяет число мест, ревизию, версии и готовность. После передачи новый вывоз начинается через `startDeparture`.
+
+**Чтение состава и архива.** [ContainerCard.tsx](../src/ui/pages/containers/ContainerCard.tsx) вызывает `getContainer(spi)` и `getTransferCandidates(spi, shipmentSpi)`. Адаптер читает `getContainerContents({containerSpi})`; опциональный `snapshotId` позволяет получить исторический снимок. `ContainerContents` включает ёмкость или снимок, пары `{ membership, shipment }` и флаг передачи. `undefined` означает отсутствие ёмкости или несовпадение снимка с ШИ. Сбой чтения отображается как ошибка загрузки. `WorkspaceState` по-прежнему обслуживает реестр, текущий комплект, попытки печати, вывоз и причины блокировок. Он содержит ШИ вложений, которых недостаточно для карточки состава.
+
+[Archive.tsx](../src/ui/pages/archive/Archive.tsx) вызывает `getArchiveDetail(id)`, который использует `searchArchive({departureId: id})`. Пустая выдача означает отсутствие карточки. `ArchiveEntry` содержит снимки, все версии и попытки. UI разделяет актуальные и заменённые документы. Поиск по ШИ ёмкости использует существующий фильтр `containerSpi`. Общий поиск с подстрокой проецируется из результатов `searchArchive` с фильтрами дат. Журнал последних операций в обработке остаётся представлением текущей сессии.
+
+## PDF и печать
+
+[renderSharedPdf](../src/application/shared/projections.ts) принимает `DocumentRenderInput` из общего контракта и возвращает `Promise<Uint8Array>`. Передайте его как `renderPdf` при создании сервиса.
+
+```ts
+type DocumentRenderInput =
+  | { kind: 'label'; document: DocumentSummary; container: ClosedContainerSnapshot }
+  | { kind: 'f23a'; document: DocumentSummary; departure: DepartureSummary; containers: ClosedContainerSnapshot[] };
+```
+
+Ярлык строится по снимку закрытия, накладная — по комплекту снимков. Передаваемые `kind`, `ownerId`, `snapshotId`, даты и ОПС нужны для пользовательских названий, контекста и печатных форм, даже когда поля опциональны в DTO. У снимков храните расчётное, измеренное и документное брутто. Снимки и готовые PDF-байты привязывайте к версии и сохраняйте неизменяемыми. Явная повторная генерация после сбоя использует новый `commandId` и тот же `documentId`. Архивная повторная печать создаёт новую попытку по сохранённым байтам. Рендерер сохраняет встроенную кириллицу, Code 128 и многостраничную ф.23а. Формы и формат штрихкода демонстрационные до утверждения официальных образцов.
+
+## Идемпотентность, хранение и вопросы интеграции
+
+Новая операция получает новый `commandId`. При неопределённом исходе адаптер сохраняет ID и тело для повтора в текущей вкладке. Идентичная команда возвращает сохранённый результат. Изменённый запрос с прежним ID возвращает `{ code: 'command_id_conflict', commandId }`. `stale_state` содержит `entity`, `expectedVersionOrRevision` и `actualVersionOrRevision`; оператору показывается обновлённое состояние. Валидация предшествует изменению состояния. В рабочем IndexedDB изменения сущностей, индексов, счётчиков и квитанции одной команды должны фиксироваться атомарно. Повтор после закрытия вкладки требует сохранять исходный ID и параметры вне текущего React-процесса. Мок и клиентский повтор в памяти не подтверждают надёжность IndexedDB, межвкладочную синхронизацию и восстановление.
+
+Рабочее ядро, XLSX и рабочие справочники участника №1 отсутствуют в доступных ветках. Нужно сверить `discardEmptyContainer`, `getContainerContents`, `ArchiveQuery.departureId`, поля результатов сверки и коды отказов. Подтвердите правила обязательных номеров, допустимые коды ручного допуска и политику редактирования характеристик тары. В ручной демоформе ОПС берётся из вывоза, группа, классификация, разряд и пересылка помечаются как синтетические. Рабочую политику подстановки этих полей необходимо согласовать. Мок начинает новый сеанс с пустым реестром. Прежние данные для регрессии доступны в тестовых конфигурациях того же общего мока. Прежняя реализация UI импортируется только историческими unit-тестами.
+
+Результаты проверок этой версии и точные команды приведены в [Acceptance_Tests.md](Acceptance_Tests.md). Результаты участника №1 для его локальной сборки на `b92052d` относятся к предыдущей версии.

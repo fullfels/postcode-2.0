@@ -10,8 +10,8 @@ async function openManual(page: Page) {
 }
 
 for (const shared of [false, true]) {
-  const mode = shared ? '@shared' : '@legacy';
-  const route = shared ? '/?postal=shared#processing' : '/#processing';
+  const mode = shared ? '@shared' : '@default';
+  const route = shared ? '/?postal=fixture-registry#processing' : '/#processing';
   test(mode + ' UX-008 сохраняет значения при ошибке и строит маршрут ручной карточки', async ({ page }) => {
     await page.goto(route);
     const form = await openManual(page);
@@ -38,7 +38,7 @@ for (const shared of [false, true]) {
     await page.getByRole('navigation', { name: 'Рабочее место' }).getByRole('link', { name: 'Ёмкости' }).click();
     await page.getByRole('navigation', { name: 'Рабочее место' }).getByRole('link', { name: 'Обработка' }).click();
     await expect(page.getByLabel('Штриховой идентификатор')).toHaveValue('IN261116999999');
-    expect(new URL(page.url()).searchParams.get('postal')).toBe(shared ? 'shared' : null);
+    expect(new URL(page.url()).searchParams.get('postal')).toBe(shared ? 'fixture-registry' : null);
   });
 
   test(mode + ' Code 128 из имитации камеры заполняет ШИ и останавливает трек', async ({ page, browserName }) => {

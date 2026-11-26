@@ -10,12 +10,12 @@ async function place(page: Page, spi: string, tare: string, model: string) {
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Вид тары').selectOption(tare);
   await dialog.getByLabel('Модель тары').selectOption(model);
-  await expect(dialog.getByLabel('Номер пломбы — при наличии')).toBeDisabled();
+  await dialog.getByLabel('Номер пломбы — при наличии').fill('ДЕМО-23');
   await dialog.getByRole('button', { name: 'Создать и подтвердить вложение' }).click();
   await page.getByRole('link', { name: 'Просмотреть состав ёмкости' }).click();
-  await expect(page.getByRole('button', { name: 'Изменить реквизиты' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Изменить реквизиты' })).toBeEnabled();
+  await expect(page.getByText('ДЕМО-23', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Закрыть ёмкость', exact: true }).click();
-  await dialog.getByLabel('Номер пломбы — при наличии').fill('ДЕМО-23');
   await dialog.getByRole('button', { name: 'Закрыть ёмкость', exact: true }).click();
   await expect(page.getByText('Ёмкость успешно закрыта.')).toBeVisible();
 }
@@ -42,8 +42,12 @@ test('@shared два ярлыка, ф.23а, сверка и архивная п�
     await expect(row.getByText('Напечатано', { exact: true })).toBeVisible();
   }
   await page.getByText(/Для сверки физических мест перейдите/).getByRole('link', { name: 'Вывоз' }).click();
-  await page.getByLabel('Фактическое количество мест').fill('2');
+  await page.getByLabel('Фактическое количество мест').fill('3');
   await page.getByRole('checkbox', { name: /Подтверждаю сверку/ }).check();
+  await page.getByRole('button', { name: 'Подтвердить сверку' }).click();
+  await expect(page.getByRole('alert')).toContainText('Количество мест не совпадает. Ожидалось: 2. Указано: 3.');
+  await expect(page.getByRole('button', { name: 'Подтвердить передачу' })).toBeDisabled();
+  await page.getByLabel('Фактическое количество мест').fill('2');
   await page.getByRole('button', { name: 'Подтвердить сверку' }).click();
   await page.getByRole('button', { name: 'Подтвердить передачу' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Передать водителю' }).click();
@@ -56,4 +60,31 @@ test('@shared два ярлыка, ф.23а, сверка и архивная п�
   await page.getByRole('button', { name: 'Подтвердить успешную печать' }).click();
   await page.getByRole('button', { name: 'Закрыть предпросмотр' }).click();
   await expect(archive.getByRole('row').filter({ hasText: 'Накладная ф.23а' })).toContainText('Попыток: 2');
+});
+
+test('общий сервис по умолчанию создаёт, редактирует и удаляет пустую ёмкость', async ({ page }) => {
+  await page.goto('/#containers');
+  await page.getByRole('link', { name: 'Новая ёмкость' }).click();
+  await page.getByLabel('Вид тары').selectOption('Коробка');
+  await page.getByLabel('Модель тары').selectOption('box_standard');
+  await page.getByLabel('Направление ёмкости').selectOption('101761');
+  await page.getByLabel('Направление накладной').selectOption('108970');
+  await page.getByLabel('Вид вложения').selectOption('Заказные');
+  await page.getByRole('button', { name: 'Создать ёмкость', exact: true }).click();
+  await expect(page.getByText('В ёмкости пока нет отправлений')).toBeVisible();
+  await expect(page.getByRole('table', { name: 'Состав ёмкости' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Закрыть ёмкость' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Изменить реквизиты' }).click();
+  await page.getByRole('dialog').getByLabel('Номер пломбы — при наличии').fill('PL-100');
+  await page.getByRole('button', { name: 'Сохранить реквизиты' }).click();
+  await expect(page.getByText('PL-100', { exact: true })).toBeVisible();
+  const heading = await page.getByRole('heading', { level: 1 }).innerText();
+  await page.getByRole('button', { name: 'Удалить пустую ёмкость' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Отмена' }).click();
+  await expect(page.getByRole('heading', { name: heading })).toBeVisible();
+  await page.getByRole('button', { name: 'Удалить пустую ёмкость' }).click();
+  await dialog.getByRole('button', { name: 'Удалить ёмкость', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ёмкости', exact: true })).toBeVisible();
+  await expect(page.getByText(heading.split(' ').at(-1)!, { exact: true })).toHaveCount(0);
 });

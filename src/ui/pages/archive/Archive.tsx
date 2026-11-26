@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ArchiveDetail, ArchiveField, ArchiveQuery, ArchiveResults } from '../../../contracts/Dispatch';
 import type { DocumentVersion } from '../../../contracts/Documents';
-import type { PostalService } from '../../../contracts/PostalService';
+import type { PostalViewService } from '../../../contracts/PostalService';
 import { grams } from '../../components/ContainerPicker';
 import { Documents } from '../documents/Documents';
 import { printLabels, titleOf } from '../documents/DocumentPreview';
@@ -17,13 +17,13 @@ const path = (id: string, version?: string) => '#archive/' + encodeURIComponent(
 const archiveLink = (id: string, back: string) => path(id) + (back ? '?back=' + encodeURIComponent(back) : '');
 const printable = (version: DocumentVersion) => version.generation === 'generated';
 
-export function Archive({ service, id, versionId, params }: { service: PostalService; id?: string; versionId?: string; params: string }) {
+export function Archive({ service, id, versionId, params }: { service: PostalViewService; id?: string; versionId?: string; params: string }) {
   if (id && versionId) return <Documents key={id + versionId} service={service} archiveId={id} archiveVersion={versionId} archiveParams={params} />;
   if (id) return <ArchiveCard key={id} service={service} id={id} back={new URLSearchParams(params).get('back') ?? ''} />;
   return <ArchiveSearch key={params} service={service} params={params} />;
 }
 
-function ArchiveSearch({ service, params }: { service: PostalService; params: string }) {
+function ArchiveSearch({ service, params }: { service: PostalViewService; params: string }) {
   const options = new URLSearchParams(params);
   const tab: Tab = options.get('tab') === 'containers' ? 'containers' : options.get('tab') === 'documents' ? 'documents' : 'departures';
   const [data, setData] = useState<ArchiveResults>();
@@ -104,7 +104,7 @@ function DocumentRow({ id, version, transferredAt, returnQuery, back }: { id: st
     <td>{printable(version) ? <a className="context-link" href={href}>Просмотреть PDF</a> : 'PDF не сформирован'}</td></tr>;
 }
 
-function ArchiveCard({ service, id, back }: { service: PostalService; id: string; back: string }) {
+function ArchiveCard({ service, id, back }: { service: PostalViewService; id: string; back: string }) {
   const [detail, setDetail] = useState<ArchiveDetail | null>();
   const [error, setError] = useState('');
   useEffect(() => {
