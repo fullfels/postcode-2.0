@@ -1,0 +1,351 @@
+{
+  "source": {
+    "file": "Справочники.docx",
+    "sha256": "f3e718f78c00a7344fb2ea323b5cc59fdbab2afe38bcdfcddff2b549845cdbe1",
+    "version": "tare-v1-f3e718f78c00"
+  },
+  "shipmentKinds": [
+    {
+      "name": "Мелкий пакет",
+      "kind": "мелкий пакет",
+      "group": "PO",
+      "sourceRow": 3
+    },
+    {
+      "name": "Трек-открытка",
+      "kind": "трек-открытка",
+      "group": "PC",
+      "sourceRow": 4
+    },
+    {
+      "name": "Трек-письмо",
+      "kind": "трек-письмо",
+      "group": "PC",
+      "sourceRow": 5
+    },
+    {
+      "name": "Бандероль",
+      "kind": "banderol",
+      "group": "PC",
+      "sourceRow": 6
+    },
+    {
+      "name": "Бандероль 1-го класса",
+      "kind": "бандероль 1-го класса",
+      "group": "PC",
+      "sourceRow": 7
+    },
+    {
+      "name": "Бланк уведомления",
+      "kind": "бланк уведомления",
+      "group": "PC",
+      "sourceRow": 8
+    },
+    {
+      "name": "ВГПО 1-го класса",
+      "kind": "вгпо 1-го класса",
+      "group": "PC",
+      "sourceRow": 9
+    },
+    {
+      "name": "Письмо",
+      "kind": "letter",
+      "group": "PC",
+      "sourceRow": 10
+    },
+    {
+      "name": "Письмо 1-го класса",
+      "kind": "letter_1class",
+      "group": "PC",
+      "sourceRow": 11
+    },
+    {
+      "name": "Письмо 2.0",
+      "kind": "письмо 2.0",
+      "group": "PC",
+      "sourceRow": 12
+    },
+    {
+      "name": "Почтовая карточка",
+      "kind": "почтовая карточка",
+      "group": "PC",
+      "sourceRow": 13
+    },
+    {
+      "name": "Секограмма",
+      "kind": "секограмма",
+      "group": "PC",
+      "sourceRow": 14
+    },
+    {
+      "name": "Бланк Межоператорского уведомления о вручении",
+      "kind": "бланк межоператорского уведомления о вручении",
+      "group": "PC",
+      "sourceRow": 15
+    },
+    {
+      "name": "Бланк почтового перевода",
+      "kind": "бланк почтового перевода",
+      "group": "PC",
+      "sourceRow": 16
+    },
+    {
+      "name": "Мешок «М»",
+      "kind": "мешок «м»",
+      "group": "PC",
+      "sourceRow": 17
+    },
+    {
+      "name": "Бандероль-комплект",
+      "kind": "бандероль-комплект",
+      "group": "PO",
+      "sourceRow": 18
+    },
+    {
+      "name": "Посылка Лёгкий возврат",
+      "kind": "посылка легкий возврат",
+      "group": "PO",
+      "sourceRow": 19
+    },
+    {
+      "name": "КПО-стандарт",
+      "kind": "кпо-стандарт",
+      "group": "PO",
+      "sourceRow": 20
+    },
+    {
+      "name": "КПО-эконом",
+      "kind": "кпо-эконом",
+      "group": "PO",
+      "sourceRow": 21
+    },
+    {
+      "name": "Курьер онлайн",
+      "kind": "courier_online",
+      "group": "PO",
+      "sourceRow": 22
+    },
+    {
+      "name": "Курьер онлайн плюс",
+      "kind": "курьер онлайн плюс",
+      "group": "PO",
+      "sourceRow": 23
+    },
+    {
+      "name": "Посылка",
+      "kind": "parcel",
+      "group": "PO",
+      "sourceRow": 24
+    },
+    {
+      "name": "Посылка 1-го класса",
+      "kind": "посылка 1-го класса",
+      "group": "PO",
+      "sourceRow": 25
+    },
+    {
+      "name": "Посылка онлайн",
+      "kind": "посылка онлайн",
+      "group": "PO",
+      "sourceRow": 26
+    },
+    {
+      "name": "Посылка Стандарт",
+      "kind": "посылка стандарт",
+      "group": "PO",
+      "sourceRow": 27
+    },
+    {
+      "name": "Посылка Экспресс",
+      "kind": "посылка экспресс",
+      "group": "PO",
+      "sourceRow": 28
+    },
+    {
+      "name": "ЕКОМ Маркетплейс",
+      "kind": "еком маркетплейс",
+      "group": "PO",
+      "sourceRow": 29
+    },
+    {
+      "name": "Отправление ВСД",
+      "kind": "отправление всд",
+      "group": "PO",
+      "sourceRow": 30
+    },
+    {
+      "name": "Отправление ДМ",
+      "kind": "отправление дм",
+      "group": "PO",
+      "sourceRow": 31
+    },
+    {
+      "name": "Пакет ДМ",
+      "kind": "пакет дм",
+      "group": "PO",
+      "sourceRow": 32
+    },
+    {
+      "name": "Пакет ДМ - возврат",
+      "kind": "пакет дм - возврат",
+      "group": "PO",
+      "sourceRow": 33
+    },
+    {
+      "name": "ЕКОМ",
+      "kind": "еком",
+      "group": "PO",
+      "sourceRow": 34
+    },
+    {
+      "name": "ГКО",
+      "kind": "гко",
+      "group": "PO",
+      "sourceRow": 35
+    },
+    {
+      "name": "Гипергруз",
+      "kind": "гипергруз",
+      "group": "PO",
+      "sourceRow": 36
+    },
+    {
+      "name": "Срочная доставка",
+      "kind": "срочная доставка",
+      "group": "PO",
+      "sourceRow": 37
+    },
+    {
+      "name": "ТСР",
+      "kind": "тср",
+      "group": "PO",
+      "sourceRow": 38
+    },
+    {
+      "name": "EMS оптимальное",
+      "kind": "ems оптимальное",
+      "group": "EMS",
+      "sourceRow": 39
+    },
+    {
+      "name": "EMS Тендер",
+      "kind": "ems тендер",
+      "group": "EMS",
+      "sourceRow": 40
+    },
+    {
+      "name": "EMS РТ",
+      "kind": "ems рт",
+      "group": "EMS",
+      "sourceRow": 41
+    },
+    {
+      "name": "Бизнес Курьер",
+      "kind": "бизнес курьер",
+      "group": "EMS",
+      "sourceRow": 42
+    },
+    {
+      "name": "Бизнес Курьер Экспресс",
+      "kind": "бизнес курьер экспресс",
+      "group": "EMS",
+      "sourceRow": 43
+    },
+    {
+      "name": "Отправление EMS",
+      "kind": "ems",
+      "group": "EMS",
+      "sourceRow": 44
+    },
+    {
+      "name": "Посылка курьер EMS",
+      "kind": "посылка курьер ems",
+      "group": "EMS",
+      "sourceRow": 45
+    }
+  ],
+  "models": {
+    "box_standard": {
+      "name": "Стандартный",
+      "containerType": "box",
+      "emptyTareG": 50,
+      "maxGrossG": 10000,
+      "groups": [
+        "PC",
+        "PO",
+        "EMS"
+      ],
+      "restriction": null,
+      "modelRow": 14,
+      "limitRow": 14,
+      "compatibilityRow": 8
+    },
+    "tray_standard": {
+      "name": "Стандартный",
+      "containerType": "tray",
+      "emptyTareG": 1900,
+      "maxGrossG": 10000,
+      "groups": [
+        "PC",
+        "PO",
+        "EMS"
+      ],
+      "restriction": null,
+      "modelRow": 11,
+      "limitRow": 10,
+      "compatibilityRow": 7
+    },
+    "bag_standard_10kg": {
+      "name": "Стандартный",
+      "containerType": "bag",
+      "emptyTareG": 110,
+      "maxGrossG": 10000,
+      "groups": [
+        "PC",
+        "PO"
+      ],
+      "restriction": "withoutSpecialInternational",
+      "modelRow": 9,
+      "limitRow": 7,
+      "compatibilityRow": 6
+    },
+    "bag_standard_32kg": {
+      "name": "Стандартный",
+      "containerType": "bag",
+      "emptyTareG": 110,
+      "maxGrossG": 32000,
+      "groups": [
+        "PC",
+        "PO",
+        "EMS"
+      ],
+      "restriction": "withSpecialInternationalOrEms",
+      "modelRow": 9,
+      "limitRow": 7,
+      "compatibilityRow": 6
+    },
+    "kps5_large": {
+      "name": "Большой (КПС-5)",
+      "containerType": "kps5",
+      "emptyTareG": 150000,
+      "maxGrossG": 500000,
+      "groups": [
+        "PC",
+        "PO",
+        "EMS"
+      ],
+      "restriction": null,
+      "modelRow": 3,
+      "limitRow": 3,
+      "compatibilityRow": 4
+    }
+  },
+  "demoContentsTypeByGroup": {
+    "PC": "registered",
+    "PO": "registered",
+    "EMS": "ems"
+  },
+  "sealRequirement": "unconfirmed",
+  "tareNumberRequirement": "unconfirmed",
+  "mixingWeightClasses": "unconfirmed"
+}

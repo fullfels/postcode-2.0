@@ -1,0 +1,51 @@
+:root {
+  font: 16px/1.6 system-ui, sans-serif;
+  color: #18283e;
+  background: #f2f5f9;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 54rem; padding: clamp(1rem, 4vw, 2.5rem); margin: auto; }
+header { border-bottom: 3px solid #184ca0; padding-bottom: 0.75rem; margin-bottom: 1.25rem; }
+h1, h2, p { margin: 0 0 0.65rem; }
+h1 { font-size: clamp(2rem, 5vw, 2.8rem); line-height: 1.18; }
+h2 { font-size: 1.3rem; }
+section, details { background: white; border: 1px solid #ccd6e4; border-radius: 0.75rem; margin: 0.9rem 0; padding: 1.15rem; }
+label { display: block; font-weight: 600; }
+.inline { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.3rem 0 0.65rem; }
+input, button { font: inherit; border-radius: 0.35rem; padding: 0.45rem 0.7rem; }
+input { border: 1px solid #7a8da7; min-width: 0; }
+#spi { width: min(21rem, 100%); }
+button { cursor: pointer; background: #174f9c; border: 1px solid #174f9c; color: white; }
+button.secondary { background: #eef4fd; color: #163e77; }
+button:disabled { cursor: default; opacity: 0.58; }
+:focus-visible { outline: 3px solid #b14c00; outline-offset: 2px; }
+.demo { color: #425672; }
+.error, .success { padding: 0.5rem 0.75rem; border-radius: 0.35rem; }
+.error { color: #8a2417; background: #fff0ea; }
+.success { color: #154f36; background: #e6f6ec; }
+.route { font-weight: 400; }
+.route input { margin-right: 0.5rem; }
+fieldset { border: 1px solid #ccd6e4; }
+.options { list-style: none; padding: 0; }
+.options li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.5rem 0; border-bottom: 1px solid #e1e6ed; }
+summary { cursor: pointer; font-weight: 600; }
+dd { margin: 0 0 0.55rem; overflow-wrap: anywhere; }
+
+.manual-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.7rem; margin-bottom: 0.8rem; }
+.manual-fields input, .manual-fields select { display: block; width: 100%; }
+.manual-fields select { border: 1px solid #7a8da7; border-radius: 0.35rem; padding: 0.45rem 0.7rem; font: inherit; }
+.manual-fields + label { margin-bottom: 0.7rem; }
+
+.operation-card, .archive-entry { border: 1px solid #d8e1ed; border-radius: 0.6rem; padding: 0.8rem; margin: 0.85rem 0; }
+.operation-card h3, .archive-entry h3 { margin: 0 0 0.35rem; font-size: 1.05rem; }
+.operation-card details { margin: 0.55rem 0; padding: 0.55rem; }
+.operation-card select { font: inherit; max-width: 100%; }
+.operation-card fieldset { padding: 0.65rem; min-width: 0; }
+.members { padding-left: 1.2rem; }
+.compact { align-items: center; margin: 0; }
+.pdf-preview { display: block; width: 100%; height: min(70vh, 42rem); border: 1px solid #ccd6e4; }
+#dispatch-heading ~ form { align-items: end; }
+#dispatch-heading ~ form input { display: block; width: 12rem; }

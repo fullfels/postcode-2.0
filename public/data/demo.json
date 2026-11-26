@@ -1,0 +1,26 @@
+{
+  "version": "demo-114000-v1",
+  "office": "114000",
+  "asOfDate": "2026-11-30",
+  "timeZone": "Europe/Moscow",
+  "defaults": {
+    "classification": "domestic",
+    "rank": "none",
+    "sourcePermission": "allowed",
+    "countryCode": "643"
+  },
+  "scenarios": {
+    "IN261116000001": { "action": "found", "postalIndex": "101760" },
+    "IN261116000004": { "action": "found", "postalIndex": "420000" },
+    "IN261116000219": { "action": "found", "postalIndex": "420000", "storage": { "confirmed": true, "expiresAt": "2026-11-29" } },
+    "IN261116900001": { "action": "found", "templateSpi": "IN261116000001", "postalIndex": "101760", "origin": "accepted", "storage": { "confirmed": true, "expiresAt": "2026-11-30" } },
+    "IN261116900002": { "action": "found", "templateSpi": "IN261116000001", "postalIndex": "000000" },
+    "IN261116900003": { "action": "source_permission_conflict" },
+    "IN261116900004": { "action": "unavailable_once", "templateSpi": "IN261116000001", "postalIndex": "101760" },
+    "IN261116900005": { "action": "found", "templateSpi": "IN261116000001", "postalIndex": "101760", "weightG": 9900 },
+    "IN261116900006": { "action": "found", "templateSpi": "IN261116000001", "postalIndex": "101760", "weightG": 100 },
+    "IN261116900007": { "action": "editable_conflict", "templateSpi": "IN261116000001", "postalIndex": null },
+    "IN261116900008": { "action": "missing_field", "templateSpi": "IN261116000001", "postalIndex": null },
+    "IN261116999999": { "action": "not_found" }
+  }
+}

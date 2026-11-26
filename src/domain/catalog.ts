@@ -1,0 +1,81 @@
+import type { ContainerView, ContentsType, DirectionPair, MailGroup, Origin, Shipment, TareModel } from '../contracts/index.ts';
+
+export interface SourceVersion {
+  file: string;
+  sha256: string;
+  version: string;
+  sheet?: string;
+}
+
+export interface RegistryRecord {
+  spi: string;
+  sourceRow: number;
+  kind: string;
+  kindLabel: string;
+  group: MailGroup | null;
+  weightG: number;
+  abbreviation: string;
+  category: string;
+  transport: string;
+  origin: Origin;
+}
+
+export interface RegistryCatalog {
+  source: SourceVersion;
+  records: RegistryRecord[];
+}
+
+interface PlanRule {
+  sourceRow: number;
+  office: string;
+  classification: 'domestic' | 'international';
+  kind: string;
+  category: string;
+  rank: string;
+  transport: string;
+  countries: string[] | null;
+  indexSet: number;
+  containerDirection: string;
+  manifestDirection: string;
+}
+
+export interface PlanCatalog {
+  source: SourceVersion;
+  rules: PlanRule[];
+  indexSets: { singles: string[]; ranges: [string, string][] }[];
+}
+
+export interface TareCatalog {
+  source: SourceVersion;
+  demoContentsTypeByGroup: Record<MailGroup, ContentsType>;
+  shipmentKinds: { kind: string; group: MailGroup }[];
+  models: Record<TareModel, Pick<ContainerView, 'containerType' | 'emptyTareG' | 'maxGrossG'> & {
+    name: string;
+    groups: MailGroup[];
+  }>;
+}
+
+export function findDomesticRoutes(plan: PlanCatalog, shipment: Shipment): DirectionPair[] {
+  const { postalIndex, countryCode } = shipment.destination;
+  if (shipment.classification !== 'domestic' || !postalIndex || !/^[0-9]{6}$/.test(postalIndex)) return [];
+
+  const pairs = new Map<string, DirectionPair>();
+  for (const rule of plan.rules) {
+    if (rule.office !== shipment.office || rule.classification !== shipment.classification ||
+        rule.kind !== shipment.kind || rule.category !== shipment.category ||
+        rule.rank !== shipment.rank || rule.transport !== shipment.transport) continue;
+    if (countryCode && rule.countries?.length && !rule.countries.includes(countryCode)) continue;
+    const indices = plan.indexSets[rule.indexSet];
+    if (!indices || (!indices.singles.includes(postalIndex) &&
+        !indices.ranges.some(([start, end]) => start <= postalIndex && postalIndex <= end))) continue;
+    const { containerDirection, manifestDirection, sourceRow } = rule;
+    const id = containerDirection + '/' + manifestDirection;
+    let pair = pairs.get(id);
+    if (!pair) {
+      pair = { containerDirection, manifestDirection, sourceRows: [] };
+      pairs.set(id, pair);
+    }
+    pair.sourceRows.push(sourceRow);
+  }
+  return [...pairs.values()];
+}

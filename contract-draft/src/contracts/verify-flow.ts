@@ -16,14 +16,14 @@ const service = createMockPostalService({ failFirstPdf: true });
 let sequence = 0;
 const id = () => ({ commandId: `check-${++sequence}` });
 
-async function found(spi: string) {
-  const result = await service.lookup(spi);
+async function found(spi: string, postal = service) {
+  const result = await postal.lookup(spi);
   check(result.kind === 'found', `Lookup failed for ${spi}`);
   return result;
 }
 
-async function assignNew(shipment: Shipment, tareModel = 'box_standard') {
-  const preview = await service.evaluate({ shipment });
+async function assignNew(shipment: Shipment, tareModel = 'box_standard', postal = service) {
+  const preview = await postal.evaluate({ shipment });
   check(preview.routing.kind === 'single', 'Expected one route');
   const option = preview.capacityOptions.find(o => o.kind === 'new_tare' && o.tareModel === tareModel);
   check(option?.kind === 'new_tare', 'Expected matching new tare');
@@ -31,13 +31,13 @@ async function assignNew(shipment: Shipment, tareModel = 'box_standard') {
     kind: 'new', containerType: option.containerType, tareModel: option.tareModel, contentsType: option.contentsType,
   };
   const command = { ...id(), shipment, previewId: preview.previewId, pair: preview.routing.pair, target };
-  const result = get(await service.assign(command));
-  check(get(await service.assign(command)).membership.containerSpi === result.container.spi, 'Duplicate command');
+  const result = get(await postal.assign(command));
+  check(get(await postal.assign(command)).membership.containerSpi === result.container.spi, 'Duplicate command');
   return result.container;
 }
 
-async function close(c: ContainerView) {
-  return get(await service.closeContainer({
+async function close(c: ContainerView, postal = service) {
+  return get(await postal.closeContainer({
     ...id(), containerSpi: c.spi, expectedRevision: c.revision,
     details: {
       contentsType: c.contentsType, containerType: c.containerType, tareModel: c.tareModel,
@@ -89,7 +89,11 @@ const blockedManual = await service.saveManual({
   ...id(), spi: demoSpi.conflict, shipment: { ...base, spi: demoSpi.conflict },
   permissionGrounds: { operatorConfirmed: true, basisCode: 'synthetic_demo_confirmation' },
 });
-check(!blockedManual.ok && blockedManual.error.code === 'not_eligible', 'Source conflict must block saveManual');
+check(
+  !blockedManual.ok && blockedManual.error.code === 'not_eligible' &&
+    blockedManual.error.eligibility.reasonCode === 'source_permission_conflict',
+  'Source conflict must block saveManual',
+);
 const blockedAssign = await service.assign({
   ...id(),
   shipment: { ...base, spi: demoSpi.conflict, sourcePermission: 'allowed' },
@@ -97,7 +101,13 @@ const blockedAssign = await service.assign({
   pair: { containerDirection: '101761', manifestDirection: '108970', sourceRows: [4781] },
   target: { kind: 'new', containerType: 'box', tareModel: 'box_standard', contentsType: 'registered' },
 });
-check(!blockedAssign.ok && blockedAssign.error.code === 'not_eligible', 'Source conflict must block assign');
+check(
+  !blockedAssign.ok && blockedAssign.error.code === 'not_eligible' &&
+    blockedAssign.error.eligibility.reasonCode === 'source_permission_conflict',
+  'Source conflict must block assign',
+);
+check((await service.getWorkspaceState()).containers.length === 0, 'Blocked commands must leave the departure empty');
+check((await service.lookup(demoSpi.conflict)).kind === 'source_conflict', 'Blocked commands must preserve the source conflict');
 
 const manual = get(await service.saveManual({
   ...id(), spi: demoSpi.missing, shipment: { ...base, spi: demoSpi.missing },
@@ -137,6 +147,7 @@ check(
     resolvedPreview2.eligibility.kind === 'eligible' &&
     resolvedPreview2.routing.kind === 'single' &&
     resolvedPreview2.routing.pair.containerDirection === '108980' &&
+    beforeConflictEdit.previewId !== resolvedPreview1.previewId &&
     resolvedPreview1.previewId !== resolvedPreview2.previewId,
   'Resolving editable conflict must produce updated evaluate results',
 );
@@ -163,6 +174,7 @@ check(
   afterMissingFix.eligibility.kind === 'eligible' &&
     afterMissingFix.routing.kind === 'single' &&
     afterMissingFix.routing.pair.containerDirection === '101761' &&
+    afterMissingFix.previewId !== beforeMissingFix.previewId &&
     afterMissingFix.capacityOptions.length > 0,
   'Filling missing destination must unblock evaluate',
 );
@@ -201,7 +213,16 @@ const overflow = await service.assign({
 check(!overflow.ok && overflow.error.code === 'capacity_exceeded' && overflow.error.expectedGrossG === 10050, 'Overflow not reported on assign');
 
 // 6. Перенос, исключение, опустевшая ёмкость (после move и remove) и снятие блокировки ф.23а
-const second = await assignNew(overflowItem, 'tray_standard');
+const alternative = rejectedBox.alternatives.find(option => option.kind === 'new_tare' && option.tareModel === 'tray_standard');
+check(alternative?.kind === 'new_tare', 'Expected a compatible standard tray');
+const { container: second } = get(await service.assign({
+  ...id(), shipment: overflowItem, previewId: overflowPreview.previewId, pair: overflowPreview.routing.pair,
+  target: {
+    kind: 'new', tareModel: alternative.tareModel, containerType: alternative.containerType,
+    contentsType: alternative.contentsType,
+  },
+}));
+check(second.calculatedGrossG === alternative.projectedGrossG, 'Alternative must accept the shipment at the projected weight');
 const returned = (await found(demoSpi.returned)).shipment;
 const preview = await service.evaluate({ shipment: returned });
 check(preview.routing.kind === 'single', 'Return route');
@@ -319,4 +340,34 @@ const pdfAgain = get(await service.getPdf(finalManifest.id));
 check(pdfAgain.bytes.every((byte, i) => byte === pdf.bytes[i]), 'Archive changed PDF');
 get(await service.startDeparture(id()));
 check((await service.lookup(demoSpi.heavy)).kind === 'already_assigned', 'Duplicate after transfer');
-console.log('Mock workflow: lookup -> conflicts/missing -> evaluate rejections -> move/remove/discardEmptyContainer -> PDF retry -> reopen -> print/transfer -> archive: OK');
+const manifestCheck = createMockPostalService({
+  renderPdf(input) {
+    check(input.kind === 'f23a', 'Expected a manifest snapshot');
+    check(input.containers.length === 1 && input.containers[0]?.spi === remaining.spi, 'Manifest must include only the remaining closed container');
+    return new TextEncoder().encode('%PDF-1.4');
+  },
+});
+const remaining = await assignNew((await found(demoSpi.returned, manifestCheck)).shipment, 'box_standard', manifestCheck);
+await close(remaining, manifestCheck);
+const temporary = await assignNew((await found(demoSpi.redirected, manifestCheck)).shipment, 'box_standard', manifestCheck);
+const { container: empty, departure: beforeDiscard } = get(await manifestCheck.remove({
+  ...id(), spi: demoSpi.redirected, containerSpi: temporary.spi, expectedRevision: temporary.revision,
+}));
+const singlePlaceBlocked = await manifestCheck.ensureManifest({
+  ...id(), departureId: beforeDiscard.id, expectedRevision: beforeDiscard.revision,
+});
+check(
+  !singlePlaceBlocked.ok && singlePlaceBlocked.error.code === 'container_empty' &&
+    singlePlaceBlocked.error.containerSpi === empty.spi,
+  'The empty container must block the single-place manifest',
+);
+const { departure: afterDiscard } = get(await manifestCheck.discardEmptyContainer({
+  ...id(), containerSpi: empty.spi, expectedRevision: empty.revision,
+}));
+const { manifest: singlePlaceManifest } = get(await manifestCheck.ensureManifest({
+  ...id(), departureId: afterDiscard.id, expectedRevision: afterDiscard.revision,
+}));
+const singlePlacePdf = get(await manifestCheck.generatePdf({ ...id(), documentId: singlePlaceManifest.id }));
+check(singlePlacePdf.document.generation === 'ready', 'Single-place manifest snapshot failed validation');
+
+console.log('Mock workflow: lookup -> conflicts/missing -> overflow alternative -> move/remove/discardEmptyContainer -> single-place f23a -> PDF retry -> reopen -> print/transfer -> archive: OK');
