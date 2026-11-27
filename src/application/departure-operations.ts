@@ -4,7 +4,7 @@ import type {
   TransferBlockingReason, TransferSnapshot, WorkspaceState,
 } from '../contracts/types.ts';
 import { normalizeSpi, recommendCapacity, samePair } from '../domain/assignment.ts';
-import { allowedContents, type TareCatalog } from '../domain/catalog.ts';
+import { allowedContents, tareRequirements, type TareCatalog } from '../domain/catalog.ts';
 import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredDocument, StoredMembership } from '../infra/postal-db.ts';
 import { createDocumentOperations } from './document-operations.ts';
 import { fail, invalid, ok, stale, summary, transferred, type CommandRunner } from './postal-commands.ts';
@@ -32,6 +32,16 @@ export function compositionItem(stored: StoredMembership) {
 
 export function validNumbers({ tareNumber, sealNumber }: { tareNumber?: string | null; sealNumber?: string | null }) {
   return [tareNumber, sealNumber].every(value => value == null || typeof value === 'string');
+}
+
+export function missingNumberFields(
+  values: { tareNumber?: string | null; sealNumber?: string | null },
+  requirements: { requiresTareNumber: boolean; requiresSealNumber: boolean },
+) {
+  const fields: string[] = [];
+  if (requirements.requiresTareNumber && !values.tareNumber?.trim()) fields.push('tareNumber');
+  if (requirements.requiresSealNumber && !values.sealNumber?.trim()) fields.push('sealNumber');
+  return fields;
 }
 
 function sameIds(first: string[], second: string[]) {
@@ -149,8 +159,8 @@ export function createDepartureOperations(context: DepartureContext): Operations
     const active = await currentDeparture(tx);
     const requested = active.id === id ? active : await tx.get('departures', id);
     if (!requested) return invalid('departureId');
-    if (requested.status === 'transferred') return transferred(requested);
     if (active.id !== id) return stale('departure', id, active.id);
+    if (requested.status === 'transferred') return transferred(requested);
     if (active.catalogVersion !== catalogVersion) return stale('departure', active.catalogVersion, catalogVersion);
     if (active.revision !== revision) return stale('departure', revision, active.revision);
     return ok(active);
@@ -162,13 +172,15 @@ export function createDepartureOperations(context: DepartureContext): Operations
       const checked = await checkedDeparture(tx, input.departureId, input.expectedDepartureRevision);
       if (!checked.ok) return checked;
       const departure = checked.data;
-      if (!context.directions.some(pair => samePair(pair, input.pair))) return invalid('pair');
+      if (!input.pair || !context.directions.some(pair => samePair(pair, input.pair))) return invalid('pair');
       const { tareModel, containerType, contentsType } = input;
       const model = Object.hasOwn(tare.models, tareModel) ? tare.models[tareModel] : undefined;
       if (!model || model.containerType !== containerType || !allowedContents(tare, tareModel).includes(contentsType)) {
         return invalid('tareModel', 'contentsType');
       }
       if (!validNumbers(input)) return invalid('tareNumber', 'sealNumber');
+      const missing = missingNumberFields(input, tareRequirements(tare, tareModel));
+      if (missing.length) return invalid(...missing);
       const spi = nextNumber(departure);
       if (!spi) return invalid('containerSpi');
       const container: ContainerView = {
@@ -190,15 +202,19 @@ export function createDepartureOperations(context: DepartureContext): Operations
       const { container, departure } = checked.data;
       if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
       const { changes } = input;
-      if (!changes || Object.keys(changes).some(key => key !== 'tareNumber' && key !== 'sealNumber') || !validNumbers(changes)) {
+      const keys = changes ? Object.keys(changes) : [];
+      const hasUpdate = Boolean(changes && (changes.tareNumber !== undefined || changes.sealNumber !== undefined));
+      if (!changes || !keys.length || !hasUpdate || keys.some(key => key !== 'tareNumber' && key !== 'sealNumber') || !validNumbers(changes)) {
         return invalid('changes');
       }
-      if (changes.tareNumber !== undefined) container.tareNumber = changes.tareNumber?.trim() || null;
-      if (changes.sealNumber !== undefined) container.sealNumber = changes.sealNumber?.trim() || null;
+      const nextTare = changes.tareNumber !== undefined ? changes.tareNumber?.trim() || null : container.tareNumber;
+      const nextSeal = changes.sealNumber !== undefined ? changes.sealNumber?.trim() || null : container.sealNumber;
+      const missing = missingNumberFields({ tareNumber: nextTare, sealNumber: nextSeal }, tareRequirements(tare, container.tareModel));
+      if (missing.length) return invalid(...missing);
+      container.tareNumber = nextTare;
+      container.sealNumber = nextSeal;
       container.revision++;
-      await invalidateManifest(tx, departure);
       await tx.put('containers', container);
-      await tx.put('departures', departure);
       return ok({ container, departure: summary(departure) });
     }),
     getContainerContents: ({ containerSpi, snapshotId }) => db.read(async tx => {
@@ -208,17 +224,28 @@ export function createDepartureOperations(context: DepartureContext): Operations
         const { items, ...container } = stored;
         const departure = await tx.get('departures', container.departureId);
         // Earlier closures only stored item IDs. Recover records still in the same closure.
-        const current = items === undefined && await tx.get('containers', containerSpi);
+        const current = items === undefined ? await tx.get('containers', containerSpi) : undefined;
         const recovered = current && current.snapshotId === snapshotId
           ? (await tx.contents(containerSpi)).map(compositionItem) : [];
         return { container, items: items ?? recovered, transferred: departure?.status === 'transferred' };
       }
       const container = await tx.get('containers', containerSpi);
       if (!container) return;
-      const [memberships, departure] = await Promise.all([
-        tx.contents(containerSpi), tx.get('departures', container.departureId),
-      ]);
-      return { container, items: memberships.map(compositionItem), transferred: departure?.status === 'transferred' };
+      const departure = await tx.get('departures', container.departureId);
+      const transferred = departure?.status === 'transferred';
+      if (container.snapshotId) {
+        const stored = await tx.get('closures', container.snapshotId);
+        if (stored && stored.spi === containerSpi) {
+          const { items, ...snapshot } = stored;
+          return {
+            container: snapshot,
+            items: items ?? (await tx.contents(containerSpi)).map(compositionItem),
+            transferred,
+          };
+        }
+      }
+      const memberships = await tx.contents(containerSpi);
+      return { container, items: memberships.map(compositionItem), transferred };
     }),
     startDeparture: input => command('startDeparture', input, async tx => {
       const last = await currentDeparture(tx);
@@ -314,6 +341,9 @@ export function createDepartureOperations(context: DepartureContext): Operations
       if (container.contentsType !== contentsType || container.containerType !== containerType || container.tareModel !== tareModel) {
         return invalid('details');
       }
+      if (!validNumbers({ tareNumber, sealNumber })) return invalid('tareNumber', 'sealNumber');
+      const missing = missingNumberFields({ tareNumber, sealNumber }, tareRequirements(tare, container.tareModel));
+      if (missing.length) return invalid(...missing);
       const measured = input.measuredGrossG;
       if (measured !== null && (!Number.isSafeInteger(measured) || measured < container.calculatedGrossG || measured > container.maxGrossG)) {
         return fail({ code: 'measurement_out_of_range', minGrossG: container.calculatedGrossG,
@@ -343,6 +373,11 @@ export function createDepartureOperations(context: DepartureContext): Operations
       if (!checked.ok) return checked;
       const { container, departure } = checked.data;
       if (container.status !== 'closed') return fail({ code: 'container_not_closed', containerSpi: container.spi, status: container.status });
+      const closure = container.snapshotId ? await tx.get('closures', container.snapshotId) : undefined;
+      if (closure && closure.items === undefined) {
+        closure.items = (await tx.contents(container.spi)).map(compositionItem);
+        await tx.put('closures', closure);
+      }
       const documents = await tx.forDeparture('documents', departure.id);
       const label = documents.find(doc => doc.summary.current && doc.summary.kind === 'label' && doc.summary.ownerId === container.spi);
       const ids = await invalidateManifest(tx, departure);

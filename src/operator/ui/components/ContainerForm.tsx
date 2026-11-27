@@ -8,6 +8,7 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
 }) {
   const [catalog, setCatalog] = useState<Awaited<ReturnType<PostalViewService['getContainerCatalog']>>>();
   const [catalogError, setCatalogError] = useState(false);
+  const [focusRefresh, setFocusRefresh] = useState(0);
   const [tare, setTare] = useState('');
   const [modelId, setModelId] = useState('');
   const [direction, setDirection] = useState('');
@@ -15,11 +16,19 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
     let active = true;
     void service.getContainerCatalog(fixedRoute).then(value => { if (active) setCatalog(value); }, () => { if (active) setCatalogError(true); });
     return () => { active = false; };
-  }, [service, fixedRoute, refresh]);
+  }, [service, fixedRoute, refresh, focusRefresh]);
+  const missingActiveDeparture = Boolean(!fixedRoute && catalog && !catalog.departure);
+  useEffect(() => {
+    if (!missingActiveDeparture) return;
+    const onFocus = () => setFocusRefresh(value => value + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [missingActiveDeparture]);
   const contents = fixedContents ?? (fixedRoute && catalog?.contents.length === 1 ? catalog.contents[0] : undefined);
   const models = catalog?.models.filter(model => model.tare === tare) ?? [];
   const model = models.find(item => item.id === modelId);
   if (!catalog) return <p role={catalogError ? 'alert' : 'status'}>{catalogError ? 'Не удалось загрузить справочник. Откройте форму повторно.' : 'Загрузка справочника…'}</p>;
+  const transferred = !fixedRoute && (catalog.departureTransferred || !catalog.departure);
 
   return <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }} onSubmit={event => {
     event.preventDefault();
@@ -33,6 +42,10 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
     }, () => { delete form.dataset.unsaved; });
   }}>
     <h3>ШИ присвоится автоматически</h3>
+    {!fixedRoute && catalog.departure && <p>Текущий вывоз: <strong className="mono">{catalog.departure.id}</strong></p>}
+    {transferred && <p className="notice warning" role="status">
+      Текущий вывоз передан. Чтобы создать ёмкость, начните новый вывоз в разделе <a className="context-link" href="#dispatch">Вывоз</a>.
+    </p>}
     <label className="form-field">Вид тары<select aria-label="Вид тары" required value={tare} onChange={event => { setTare(event.target.value); setModelId(''); }}>
       <option value="">Выберите вид тары</option>{[...new Set(catalog.models.map(item => item.tare))].map(item => <option key={item}>{item}</option>)}
     </select></label>
@@ -52,6 +65,6 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
     <label className="form-field">Номер тары{!model?.requiresTareNumber && ' — при наличии'}<input required={model?.requiresTareNumber} name="tareNumber" /></label>
     <label className="form-field">Номер пломбы{!model?.requiresSealNumber && ' — при наличии'}<input required={model?.requiresSealNumber} name="sealNumber" /></label>
     {error && <p className="notice error" role="alert">{error}</p>}
-    <footer className="actions"><button type="button" onClick={event => { if (event.currentTarget.form) delete event.currentTarget.form.dataset.unsaved; cancel(); }} disabled={busy}>Отмена</button><button className="primary" disabled={busy}>{label}</button></footer>
+    <footer className="actions"><button type="button" onClick={event => { if (event.currentTarget.form) delete event.currentTarget.form.dataset.unsaved; cancel(); }} disabled={busy}>Отмена</button><button className="primary" disabled={busy || transferred}>{label}</button></footer>
   </form>;
 }

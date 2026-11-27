@@ -5,11 +5,11 @@ import type {
   SaveManualResult, Shipment, ShipmentField, TareModel, PostalCatalogs,
 } from '../contracts/types.ts';
 import { allowsGroup, checkEligibility, normalizeSpi, recommendCapacity, samePair, validDate, validSpi } from '../domain/assignment.ts';
-import { allowedContents, findDomesticRoutes, manualCatalog, officeDirections, type PlanCatalog, type TareCatalog } from '../domain/catalog.ts';
+import { allowedContents, findDomesticRoutes, manualCatalog, officeDirections, tareRequirements, type PlanCatalog, type TareCatalog } from '../domain/catalog.ts';
 import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredManual } from '../infra/postal-db.ts';
 import { isCategory, isShipmentKind, isTransport, type DemoCatalog, type RegistrySource } from './registry-source.ts';
 
-import { createDepartureOperations, invalidateManifest, nextNumber, validNumbers, workspaceState } from './departure-operations.ts';
+import { createDepartureOperations, invalidateManifest, missingNumberFields, nextNumber, validNumbers, workspaceState } from './departure-operations.ts';
 import { fail, fingerprint, invalid, ok, readReceipt, stale, summary, transferred, type Command } from './postal-commands.ts';
 
 const immutableFields = [
@@ -29,7 +29,7 @@ export function createPostalService(
     tareModels: (Object.keys(tare.models) as TareModel[]).map(tareModel => ({
       tareModel, containerType: tare.models[tareModel].containerType,
       emptyTareG: tare.models[tareModel].emptyTareG, maxGrossG: tare.models[tareModel].maxGrossG,
-      contentsTypes: allowedContents(tare, tareModel), requiresTareNumber: false, requiresSealNumber: false,
+      contentsTypes: allowedContents(tare, tareModel), ...tareRequirements(tare, tareModel),
     })),
     ranks: [{ code: 'none', label: 'Без разряда' }, { code: 'government', label: 'Правительственное' },
       { code: 'military', label: 'Воинское' }, { code: 'service', label: 'Служебное' }, { code: 'judicial', label: 'Судебное' }],
@@ -215,6 +215,8 @@ export function createPostalService(
         return invalid('target');
       }
       if (!validNumbers(target)) return invalid('tareNumber', 'sealNumber');
+      const missing = missingNumberFields(target, tareRequirements(tare, option.tareModel));
+      if (missing.length) return invalid(...missing);
       const spi = nextNumber(departure);
       if (!spi) return invalid('containerSpi');
       container = {

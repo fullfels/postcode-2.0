@@ -5,11 +5,36 @@ export const ok = <T>(data: T): CommandResult<T> => ({ ok: true, data });
 export const fail = (error: PostalServiceError): CommandResult<never> => ({ ok: false, error });
 export const invalid = (...fields: string[]) => fail({ code: 'validation_error', fields });
 
+function canonical(value: unknown): string | undefined {
+  if (value !== null && typeof value === 'object' && 'toJSON' in value && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return canonical((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'NaN';
+    if (value === Infinity) return 'Infinity';
+    if (value === -Infinity) return '-Infinity';
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return '[' + value.map(item => canonical(item) ?? 'null').join(',') + ']';
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .flatMap(([key, item]) => {
+        const encoded = canonical(item);
+        return encoded === undefined ? [] : [JSON.stringify(key) + ':' + encoded];
+      });
+    return '{' + entries.join(',') + '}';
+  }
+  return undefined;
+}
+
 export function fingerprint(value: unknown) {
-  return JSON.stringify(value, (_, item: unknown) =>
-    item && typeof item === 'object' && !Array.isArray(item)
-      ? Object.fromEntries(Object.entries(item).sort(([left], [right]) => left.localeCompare(right)))
-      : item);
+  return canonical(value) ?? '';
 }
 
 export function stale(entity: 'departure' | 'shipment' | 'preview' | 'container', expected: string | number, actual: string | number) {

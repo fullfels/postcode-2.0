@@ -71,7 +71,8 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
       setDocumentOffice(detail?.snapshot?.office);
       if (scope && !foundScope.current) {
         foundScope.current = true;
-        const label = value.versions.find(version => version.ownerId === scope && current(version));
+        const label = value.versions.find(version => version.ownerId === scope && current(version))
+          ?? value.extraVersions?.find(version => version.ownerId === scope && current(version));
         if (label?.generation === 'generated') setPreview({ id: label.id, fromHistory: false });
       }
     }
@@ -83,7 +84,7 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
     return () => { mounted.current = false; };
   }, [refresh, focusRevision]);
 
-  const view = data?.versions.find(item => item.id === preview?.id);
+  const view = data?.versions.find(item => item.id === preview?.id) ?? data?.extraVersions?.find(item => item.id === preview?.id);
   useEffect(() => {
     if (preview && view && !current(view) && !preview.fromHistory) {
       setPreview(undefined);
@@ -236,7 +237,12 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
           </section>
           {extra && !places.some(item => item.spi === extra.spi) && <section className="registry documents-register">
             <header><h2>Ярлык выбранной ёмкости</h2></header>
-            <div className="table-scroll"><table aria-label="Ярлык выбранной ёмкости"><tbody>{documentRow('Ярлык ёмкости', extra.spi, active.find(item => item.ownerId === extra.spi), extra)}</tbody></table></div>
+            <div className="table-scroll"><table aria-label="Ярлык выбранной ёмкости"><tbody>{documentRow(
+              'Ярлык ёмкости',
+              extra.spi,
+              data.extraVersions?.find(item => current(item) && item.ownerId === extra.spi) ?? active.find(item => item.ownerId === extra.spi),
+              extra,
+            )}</tbody></table></div>
           </section>}
           {history.length > 0 && <section className="registry documents-register">
             <header><h2>История заменённых версий</h2><small>Хранятся для просмотра</small></header>

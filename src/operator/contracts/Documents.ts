@@ -42,6 +42,7 @@ export interface DocumentSet {
   readyForReconciliation: boolean;
   reconciliationRevision: number;
   versions: DocumentVersion[];
+  extraVersions?: DocumentVersion[] | undefined;
 }
 
 export type DocumentError = 'not_found' | 'not_ready' | 'superseded' | 'generation_failed' | 'print_finalized' | 'stale_state';

@@ -1,7 +1,7 @@
 import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
 import { ChevronRight, Plus, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { Container, ContainerDraft, PostalViewService } from '../../../contracts/PostalService';
+import type { Container, ContainerDetail, ContainerDraft, PostalViewService } from '../../../contracts/PostalService';
 import { ContainerForm } from '../../components/ContainerForm';
 import { grams } from '../../components/ContainerPicker';
 import { containerErrors } from '../../components/containerErrors';
@@ -10,13 +10,17 @@ import { ContainerCard } from './ContainerCard';
 import { ContainerStatus } from './ContainerStatus';
 
 export function Containers({ service, page, office }: { service: PostalViewService; page?: string | undefined; office?: string | undefined }) {
-  if (page === 'new') return <CreateContainer service={service} />;
+  const [created, setCreated] = useState<ContainerDetail>();
+  useEffect(() => {
+    if (created && page !== 'new' && page !== created.container.spi) setCreated(undefined);
+  }, [page, created]);
+  if (page === 'new') return <CreateContainer service={service} onCreated={setCreated} />;
   if (page === 'open') return <Registry key={page} service={service} office={office} initiallyOpen />;
-  if (page) return <ContainerCard key={page} service={service} spi={page} />;
+  if (page) return <ContainerCard key={page} service={service} spi={page} initialDetail={created?.container.spi === page ? created : undefined} />;
   return <Registry service={service} office={office} />;
 }
 
-function CreateContainer({ service }: { service: PostalViewService }) {
+function CreateContainer({ service, onCreated }: { service: PostalViewService; onCreated(detail: ContainerDetail): void }) {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -28,10 +32,17 @@ function CreateContainer({ service }: { service: PostalViewService }) {
     setError('');
     try {
       const result = await service.changeContainer({ type: 'create', draft, commandId: crypto.randomUUID() });
-      if (result.status === 'ok') { markSaved(); window.location.hash = '#containers/' + result.detail.container.spi; }
-      else if (result.status !== 'discarded') {
-        setError(containerErrors[result.status]);
-        if (result.status === 'stale_state') setRefresh(value => value + 1);
+      if (result.status === 'ok') {
+        onCreated(result.detail);
+        markSaved();
+        window.location.hash = '#containers/' + result.detail.container.spi;
+      } else if (result.status !== 'discarded') {
+        setError(result.status === 'departure_transferred'
+          ? 'Текущий вывоз передан. Начните новый вывоз перед созданием ёмкости.'
+          : containerErrors[result.status]);
+        if (result.status === 'stale_state' || result.status === 'departure_transferred') {
+          setRefresh(value => value + 1);
+        }
       }
     } catch {
       setError('Не удалось создать ёмкость. Повторите попытку.');

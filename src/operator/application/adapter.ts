@@ -4,7 +4,34 @@ import type * as S from '../../contracts/types.ts';
 import type * as U from '../contracts/PostalService.ts';
 import type { DocumentResult, DocumentVersion, PrintAttempt } from '../contracts/Documents.ts';
 import type { ArchiveDetail, ArchiveQuery, ArchiveResults, Departure, DepartureResult } from '../contracts/Dispatch.ts';
-import { attempt, container, contents, documents, models, shipment, snapshot, tares } from './projections';
+import { attempt, container, contents, documents, models, shipment, snapshot, tares } from './projections.ts';
+
+function canonical(value: unknown): string | undefined {
+  if (value !== null && typeof value === 'object' && 'toJSON' in value && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return canonical((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'NaN';
+    if (value === Infinity) return 'Infinity';
+    if (value === -Infinity) return '-Infinity';
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(item => canonical(item) ?? 'null').join(',') + ']';
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .flatMap(([k, v]) => {
+        const encoded = canonical(v);
+        return encoded === undefined ? [] : [JSON.stringify(k) + ':' + encoded];
+      });
+    return '{' + entries.join(',') + '}';
+  }
+  return undefined;
+}
+const canonicalKey = (value: unknown) => canonical(value) ?? '';
 
 type NewTare = Extract<S.CapacityOption, { kind: 'new_tare' }>;
 const same = (a: U.Route, b: U.Route) => a.containerDirection === b.containerDirection && a.manifestDirection === b.manifestDirection;
@@ -44,28 +71,46 @@ function candidate(item: S.ContainerView, result: S.EvaluateResult, state: S.Wor
 const done = <T>(value: T): { status: 'ok'; value: T } => ({ status: 'ok', value });
 
 export class SharedPostalAdapter implements U.PostalViewService {
+  private readonly core: SharedService;
   private readonly shipments = new Map<string, S.Shipment>();
   private readonly options = new Map<string, { shipment: S.Shipment; pair: S.DirectionPair; newTares: NewTare[] }>();
   private latest?: { route: U.Route; tares: NewTare[]; group: string };
   private readonly uncertain = new Map<string, { commandId: string }>();
   private readonly recent = new Map<string, U.Operation>();
   private readonly generated = new Map<string, Promise<DocumentResult<DocumentVersion>>>();
+  private readonly knownContainers = new Map<string, S.ContainerView>();
   private workspace?: S.WorkspaceState;
+  private catalog?: S.PostalCatalogs;
 
-  constructor(private readonly core: SharedService) {}
+  constructor(core: SharedService) {
+    this.core = core;
+  }
 
   async refreshWorkspace() { await this.read(); }
 
   private async read() {
     this.workspace = await this.core.getWorkspaceState();
+    for (const item of this.workspace.containers) this.knownContainers.set(item.spi, item);
     return this.workspace;
+  }
+
+  private async catalogs() {
+    const value = await this.core.getCatalogs();
+    this.catalog = value;
+    return value;
+  }
+
+  private clearUncertain(prefix: string) {
+    for (const key of this.uncertain.keys()) {
+      if (key.startsWith(prefix)) this.uncertain.delete(key);
+    }
   }
 
   private async run<C extends { commandId: string }, T>(
     name: string, payload: C, invoke: (command: C) => Promise<S.CommandResult<T>>, intent?: string,
   ) {
     const { commandId: _id, ...body } = payload;
-    const key = intent ?? JSON.stringify([name, body]);
+    const key = intent ?? canonicalKey([name, body]);
     // A key identifies one command type and a single UI intent.
     const command = (this.uncertain.get(key) as C | undefined) ?? structuredClone(payload);
     this.uncertain.set(key, command);
@@ -103,7 +148,11 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const status = result.eligibility.kind === 'blocked' ? 'blocked' : pairs.length ? 'allowed' : 'no_route';
     const reason = result.eligibility.kind === 'blocked' ? eligibilityReasons[result.eligibility.reasonCode] :
       result.eligibility.reasonCode === 'storage_expired' ? 'Срок хранения истёк. Выберите направление.' : undefined;
-    if (!pair || status !== 'allowed') return { status, routes: pairs, candidates: [], reason };
+    const missingFields = result.eligibility.kind === 'blocked' &&
+      (result.eligibility.reasonCode === 'missing_required_fields' || result.eligibility.reasonCode === 'field_conflict')
+      ? (result.eligibility.blockingFields ?? []).map(field => fieldLabels[field] ?? field)
+      : [];
+    if (!pair || status !== 'allowed') return { status, routes: pairs, candidates: [], reason, missingFields };
     const newTares = result.capacityOptions.filter((option): option is NewTare => option.kind === 'new_tare');
     this.options.set(result.previewId, { shipment: record, pair, newTares });
     this.latest = { route: pair, tares: newTares, group: newTares[0] ? contents[newTares[0].contentsType] : draft.group };
@@ -116,7 +165,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
       return [candidate(item, result, state)];
     });
     return {
-      status, routes: pairs, route: pair, reason, previewId: result.previewId, canCreate: newTares.length > 0,
+      status, routes: pairs, route: pair, reason, missingFields, previewId: result.previewId, canCreate: newTares.length > 0,
       candidates: [...preferred, ...[...candidates.values()].map(item => candidate(item, result, state))],
       rejections: result.rejectedCapacities.flatMap(rejection => rejection.reasonCode === 'capacity_exceeded' ? [{
         spi: rejection.containerSpi, currentGrossG: rejection.currentGrossG,
@@ -126,23 +175,28 @@ export class SharedPostalAdapter implements U.PostalViewService {
   }
 
   async saveManual(input: ManualRegistration): Promise<U.Lookup> {
-    const { departure } = await this.read();
-    const catalog = await this.getManualCatalog();
-    if (!departure?.office || !catalog.origin.some(item => item.code === input.origin) ||
-        !catalog.kind.some(item => item.code === input.kind) || !catalog.category.some(item => item.code === input.category) ||
-        !catalog.countryCode.some(item => item.code === input.countryCode) ||
-        !catalog.basisCode.some(item => item.code === input.permissionGrounds.basisCode)) {
-      throw new Error('Карточку сохранить не удалось. Проверьте реквизиты и подтверждение допуска.');
+    const spi = input.spi.trim().toUpperCase();
+    const normalized: ManualRegistration = { ...input, spi };
+    const intent = canonicalKey(['saveManual', normalized]);
+    let payload = this.uncertain.get(intent) as S.SaveManualCommand | undefined;
+    if (!payload) {
+      const [{ departure }, catalog] = await Promise.all([this.read(), this.getManualCatalog()]);
+      if (!departure?.office || !catalog.origin.some(item => item.code === input.origin) ||
+          !catalog.kind.some(item => item.code === input.kind) || !catalog.category.some(item => item.code === input.category) ||
+          !catalog.countryCode.some(item => item.code === input.countryCode) ||
+          !catalog.basisCode.some(item => item.code === input.permissionGrounds.basisCode)) {
+        throw new Error('Карточку сохранить не удалось. Проверьте реквизиты и подтверждение допуска.');
+      }
+      const record: S.Shipment = {
+        spi, origin: input.origin, source: 'manual_entry',
+        sourceRevision: 'manual', sourcePermission: 'allowed', office: departure.office, classification: 'domestic', kind: input.kind,
+        category: input.category, group: 'PC', rank: 'none', transport: 'ground', weightG: input.weightG,
+        destination: { postalIndex: input.postalIndex, countryCode: input.countryCode },
+        syntheticFields: ['office', 'classification', 'group', 'rank', 'transport'],
+      };
+      payload = { commandId: crypto.randomUUID(), spi, shipment: record, permissionGrounds: input.permissionGrounds };
     }
-    const record: S.Shipment = {
-      spi: input.spi.trim().toUpperCase(), origin: input.origin, source: 'manual_entry',
-      sourceRevision: 'manual', sourcePermission: 'allowed', office: departure.office, classification: 'domestic', kind: input.kind,
-      category: input.category, group: 'PC', rank: 'none', transport: 'ground', weightG: input.weightG,
-      destination: { postalIndex: input.postalIndex, countryCode: input.countryCode },
-      syntheticFields: ['office', 'classification', 'group', 'rank', 'transport'],
-    };
-    const result = await this.run('saveManual', { commandId: crypto.randomUUID(), spi: record.spi, shipment: record,
-      permissionGrounds: input.permissionGrounds } satisfies S.SaveManualCommand, call => this.core.saveManual(call));
+    const result = await this.run('saveManual', payload, call => this.core.saveManual(call), intent);
     if (!result.ok) {
       if (result.error.code === 'already_assigned') return { status: 'already_assigned', containerSpi: result.error.containerSpi };
       if (result.error.code === 'not_eligible') {
@@ -150,7 +204,8 @@ export class SharedPostalAdapter implements U.PostalViewService {
       }
       throw new Error('Карточку сохранить не удалось. Проверьте ШИ, реквизиты и подтвердите основание допуска.');
     }
-    this.shipments.set(record.spi, result.data.shipment);
+    this.clearUncertain('["saveManual",');
+    this.shipments.set(spi, result.data.shipment);
     return { status: 'found', shipment: shipment(result.data.shipment) };
   }
 
@@ -164,25 +219,30 @@ export class SharedPostalAdapter implements U.PostalViewService {
       target = { kind: 'new', tareModel: selected.tareModel, containerType: selected.containerType, contentsType: selected.contentsType,
         tareNumber: command.create.tareNumber ?? null, sealNumber: command.create.sealNumber ?? null };
     } else target = { kind: 'existing', containerSpi: command.containerSpi, expectedRevision: command.revision };
+    const intent = target.kind === 'new'
+      ? canonicalKey(['assign', command.previewId, 'new', target])
+      : canonicalKey(['assign', command.previewId, 'existing', target.containerSpi]);
     const result = await this.run('assign', { commandId: command.commandId, previewId: command.previewId,
-      shipment: preview.shipment, pair: preview.pair, target }, call => this.core.assign(call));
+      shipment: preview.shipment, pair: preview.pair, target }, call => this.core.assign(call), intent);
     if (!result.ok) return { status: errors[result.error.code] };
     this.shipments.set(preview.shipment.spi, preview.shipment);
+    this.knownContainers.set(result.data.container.spi, result.data.container);
     const operation = { shipment: shipment(preview.shipment), container: container(result.data.container) };
     this.recent.set(preview.shipment.spi, operation);
     return { status: 'assigned', operation };
   }
 
   async getManualCatalog() {
-    return (await this.core.getCatalogs()).manual;
+    return (await this.catalogs()).manual;
   }
 
   async getContainerCatalog(context?: U.Route): ReturnType<U.PostalViewService['getContainerCatalog']> {
-    const [catalog, state] = await Promise.all([this.core.getCatalogs(), this.read()]);
+    const [catalog, state] = await Promise.all([this.catalogs(), this.read()]);
     const latest = context && this.latest && same(context, this.latest.route) ? this.latest : undefined;
     const available = context ? catalog.tareModels.filter(model => latest?.tares.some(option => option.tareModel === model.tareModel)) : catalog.tareModels;
     const departure = !context && state.departure?.status === 'active' && state.departure.id === catalog.departureId
       ? { id: state.departure.id, revision: state.departure.revision } : undefined;
+    const departureTransferred = !context && state.departure?.status === 'transferred';
     return {
       models: available.map(model => ({
         id: model.tareModel, tare: tares[model.containerType], model: models[model.tareModel],
@@ -193,6 +253,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
       routes: context ? [context] : catalog.directions,
       contents: latest ? [latest.group] : [...new Set(available.flatMap(model => model.contentsTypes.map(code => contents[code])))],
       ...(departure ? { departure } : {}),
+      ...(departureTransferred ? { departureTransferred: true } : {}),
     };
   }
 
@@ -201,6 +262,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const remembered = new Map(this.recent);
     const stored = await Promise.all(state.containers.map(async item => {
       const composition = await this.core.getContainerContents({ containerSpi: item.spi });
+      for (const entry of composition?.items ?? []) this.shipments.set(entry.membership.spi, entry.shipment);
       return (composition?.items ?? []).map(({ shipment: record }) => ({
         shipment: shipment(record), container: container(item, state.departure?.status === 'transferred'),
       }));
@@ -220,31 +282,60 @@ export class SharedPostalAdapter implements U.PostalViewService {
     return state.containers.map(item => container(item, state.departure?.status === 'transferred'));
   }
 
-  private async detail(item: S.ContainerView | S.ClosedContainerSnapshot): Promise<U.ContainerDetail> {
-    const stored = await this.core.getContainerContents({
-      containerSpi: item.spi, ...(item.snapshotId ? { snapshotId: item.snapshotId } : {}),
-    });
-    return this.projectDetail(item, stored);
+  private tareRequirementsFor(place: S.ContainerView | S.ClosedContainerSnapshot, transferred?: boolean, catalog?: S.PostalCatalogs) {
+    if (transferred || !('status' in place) || place.status !== 'open') return undefined;
+    const model = catalog?.tareModels.find(entry => entry.tareModel === place.tareModel);
+    return model && { requiresTareNumber: model.requiresTareNumber, requiresSealNumber: model.requiresSealNumber };
   }
 
-  private projectDetail(item: S.ContainerView | S.ClosedContainerSnapshot, stored?: S.ContainerContents): U.ContainerDetail {
+  private projectDetail(
+    item: S.ContainerView | S.ClosedContainerSnapshot,
+    stored?: S.ContainerContents,
+    catalog?: S.PostalCatalogs,
+  ): U.ContainerDetail {
+    for (const entry of stored?.items ?? []) this.shipments.set(entry.membership.spi, entry.shipment);
     const records = new Map(stored?.items.map(entry => [entry.membership.spi, entry.shipment]));
     const shipments = item.itemSpis.flatMap(spi => {
       const known = records.get(spi);
       return known ? [shipment(known)] : [];
     });
-    const closed = stored?.container && 'closedAt' in stored.container ? stored.container : undefined;
+    const closed = stored?.container && 'closedAt' in stored.container ? stored.container : 'closedAt' in item ? item : undefined;
     return {
-      container: container(item, stored?.transferred), shipments,
+      container: container(item, stored?.transferred),
+      shipments,
       unresolvedShipmentSpis: item.itemSpis.filter(spi => !records.has(spi)),
+      tareRequirements: this.tareRequirementsFor(item, stored?.transferred, catalog),
       snapshot: closed ? { ...snapshot(closed), shipments } : undefined,
     };
+  }
+
+  private fallbackDetail(item: S.ContainerView | S.ClosedContainerSnapshot, transferred = false): U.ContainerDetail {
+    const records = item.itemSpis.flatMap(spi => {
+      const known = this.shipments.get(spi);
+      return known ? [shipment(known)] : [];
+    });
+    const closed = 'closedAt' in item ? item : undefined;
+    return {
+      container: container(item, transferred),
+      shipments: records,
+      unresolvedShipmentSpis: item.itemSpis.filter(spi => !this.shipments.has(spi)),
+      tareRequirements: this.tareRequirementsFor(item, transferred, this.catalog),
+      snapshot: closed ? { ...snapshot(closed), shipments: records } : undefined,
+    };
+  }
+
+  private async readAfterMutation(place: S.ContainerView | S.ClosedContainerSnapshot): Promise<U.ContainerDetail> {
+    if (!('closedAt' in place)) this.knownContainers.set(place.spi, place);
+    // The command has already committed. A failed follow-up read must not turn it into a retry or write error.
+    return await this.getContainer(place.spi).catch(() => undefined) ?? this.fallbackDetail(place);
   }
 
   async getContainer(spi: string) {
     const current = await this.core.getContainerContents({ containerSpi: spi });
     if (!current) return;
-    return current.container.snapshotId ? this.detail(current.container) : this.projectDetail(current.container, current);
+    const open = !current.transferred && 'status' in current.container && current.container.status === 'open';
+    const catalog = open ? await this.catalogs().catch(() => this.catalog) : undefined;
+    return this.projectDetail(current.container, current, catalog);
   }
 
   async getTransferCandidates(spi: string, shipmentSpi: string) {
@@ -252,6 +343,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const source = state.containers.find(item => item.spi === spi && item.status === 'open' && item.itemSpis.includes(shipmentSpi));
     if (!source || state.departure?.status !== 'active') return [];
     const composition = await this.core.getContainerContents({ containerSpi: spi });
+    for (const entry of composition?.items ?? []) this.shipments.set(entry.membership.spi, entry.shipment);
     const detail = composition?.items.find(item => item.membership.spi === shipmentSpi)?.shipment;
     if (!detail) return [];
     const first = await this.core.evaluate({ shipment: detail });
@@ -262,20 +354,51 @@ export class SharedPostalAdapter implements U.PostalViewService {
     return state.containers.filter(item => item.spi !== spi).map(item => candidate(item, result, state));
   }
 
+  private containerError(error: S.PostalServiceError, forOpenContainer = false): U.ContainerError {
+    if (forOpenContainer && error.code === 'incompatible_container' && error.reasons.includes('status')) {
+      return 'closed';
+    }
+    return errors[error.code];
+  }
+
+  private async createPayload(command: Extract<U.ContainerCommand, { type: 'create' }>): Promise<S.CreateContainerCommand | undefined> {
+    const { draft, commandId } = command;
+    const [catalog, currentDeparture] = await Promise.all([
+      this.catalogs(),
+      draft.departure ? Promise.resolve(draft.departure) : this.read().then(state => state.departure),
+    ]);
+    const pair = catalog.directions.find(item => same(item, draft.route));
+    const model = catalog.tareModels.find(item => item.tareModel === draft.tareModelId);
+    const contentsType = model?.contentsTypes.find(code => contents[code] === draft.contents);
+    if (!currentDeparture || !pair || !model || !contentsType) return;
+    return {
+      commandId,
+      departureId: currentDeparture.id,
+      expectedDepartureRevision: currentDeparture.revision,
+      pair,
+      contentsType,
+      containerType: model.containerType,
+      tareModel: model.tareModel,
+      tareNumber: draft.tareNumber ?? null,
+      sealNumber: draft.sealNumber ?? null,
+    };
+  }
+
   async changeContainer(command: U.ContainerCommand): Promise<U.ContainerResult> {
     if (command.type === 'create') {
-      const { draft, commandId } = command;
-      const catalog = await this.core.getCatalogs();
-      const pair = catalog.directions.find(item => same(item, draft.route));
-      const model = catalog.tareModels.find(item => item.tareModel === draft.tareModelId);
-      const contentsType = model?.contentsTypes.find(code => contents[code] === draft.contents);
-      if (!draft.departure || !pair || !model || !contentsType) return { status: 'invalid_fields' };
-      const result = await this.run('createContainer', {
-        commandId, departureId: draft.departure.id, expectedDepartureRevision: draft.departure.revision, pair, contentsType,
-        containerType: model.containerType, tareModel: model.tareModel, tareNumber: draft.tareNumber ?? null,
-        sealNumber: draft.sealNumber ?? null,
-      }, call => this.core.createContainer(call));
-      return result.ok ? { status: 'ok', detail: await this.detail(result.data.container) } : { status: errors[result.error.code] };
+      const { departure: _departure, ...fields } = command.draft;
+      const intent = canonicalKey(['createContainer', {
+        ...fields,
+        tareNumber: fields.tareNumber ?? null,
+        sealNumber: fields.sealNumber ?? null,
+      }]);
+      const pending = this.uncertain.get(intent) as S.CreateContainerCommand | undefined;
+      const payload = pending ?? await this.createPayload(command);
+      if (!payload) return { status: 'invalid_fields' };
+      const result = await this.run('createContainer', payload, call => this.core.createContainer(call), intent);
+      if (!result.ok) return { status: this.containerError(result.error) };
+      this.clearUncertain('["createContainer",');
+      return { status: 'ok', detail: await this.readAfterMutation(result.data.container) };
     }
     const base = { commandId: command.commandId, containerSpi: command.spi, expectedRevision: command.revision };
     if (command.type === 'update') {
@@ -283,31 +406,59 @@ export class SharedPostalAdapter implements U.PostalViewService {
         ...(command.tareNumber !== undefined ? { tareNumber: command.tareNumber } : {}),
         ...(command.sealNumber !== undefined ? { sealNumber: command.sealNumber } : {}),
       };
-      const result = await this.run('updateContainerDetails', { ...base, changes }, call => this.core.updateContainerDetails(call));
-      return result.ok ? { status: 'ok', detail: await this.detail(result.data.container) } : { status: errors[result.error.code] };
+      const intent = canonicalKey(['updateContainerDetails', command.spi, changes]);
+      const result = await this.run('updateContainerDetails', { ...base, changes }, call => this.core.updateContainerDetails(call), intent);
+      if (!result.ok) return { status: this.containerError(result.error, true) };
+      this.clearUncertain('["updateContainerDetails",' + JSON.stringify(command.spi) + ',');
+      return { status: 'ok', detail: await this.readAfterMutation(result.data.container) };
     }
     if (command.type === 'discard') {
-      const result = await this.run('discardEmptyContainer', base, call => this.core.discardEmptyContainer(call));
-      return result.ok ? { status: 'discarded' } : { status: errors[result.error.code] };
+      const intent = canonicalKey(['discardEmptyContainer', command.spi]);
+      const result = await this.run('discardEmptyContainer', base, call => this.core.discardEmptyContainer(call), intent);
+      return result.ok ? { status: 'discarded' } : { status: this.containerError(result.error, true) };
     }
     if (command.type === 'move') {
+      const intent = canonicalKey(['move', command.spi, command.shipmentSpi, command.target.spi]);
       const result = await this.run('move', {
         commandId: command.commandId, spi: command.shipmentSpi, sourceContainerSpi: command.spi,
         sourceExpectedRevision: command.revision, targetContainerSpi: command.target.spi, targetExpectedRevision: command.target.revision,
-      }, call => this.core.move(call));
-      return result.ok ? { status: 'ok', detail: await this.detail(result.data.sourceContainer), target: await this.detail(result.data.targetContainer) } : { status: errors[result.error.code] };
+      }, call => this.core.move(call), intent);
+      return result.ok
+        ? { status: 'ok', detail: await this.readAfterMutation(result.data.sourceContainer), target: await this.readAfterMutation(result.data.targetContainer) }
+        : { status: this.containerError(result.error) };
     }
     if (command.type === 'close') {
-      const item = (await this.read()).containers.find(entry => entry.spi === command.spi);
-      if (!item) return { status: 'stale_state' };
-      const result = await this.run('close', { ...base, measuredGrossG: command.measuredGrossG ?? null,
-        details: { tareModel: item.tareModel, containerType: item.containerType, contentsType: item.contentsType,
-          tareNumber: command.tareNumber ?? item.tareNumber, sealNumber: command.sealNumber ?? item.sealNumber } }, call => this.core.closeContainer(call));
-      return result.ok ? { status: 'ok', detail: await this.detail(result.data.container) } : { status: errors[result.error.code] };
+      const intent = canonicalKey([
+        'close', command.spi, command.measuredGrossG ?? null, command.tareNumber ?? null, command.sealNumber ?? null,
+      ]);
+      let payload = this.uncertain.get(intent) as S.CloseContainerCommand | undefined;
+      if (!payload) {
+        const state = await this.read().catch(() => undefined);
+        const item = state?.containers.find(entry => entry.spi === command.spi) ?? this.knownContainers.get(command.spi);
+        if (!item) return { status: 'stale_state' };
+        payload = {
+          ...base,
+          measuredGrossG: command.measuredGrossG ?? null,
+          details: {
+            tareModel: item.tareModel,
+            containerType: item.containerType,
+            contentsType: item.contentsType,
+            tareNumber: command.tareNumber ?? item.tareNumber,
+            sealNumber: command.sealNumber ?? item.sealNumber,
+          },
+        };
+      }
+      const result = await this.run('close', payload, call => this.core.closeContainer(call), intent);
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: this.containerError(result.error, true) };
     }
-    const result = command.type === 'reopen' ? await this.run('reopen', base, call => this.core.reopenContainer(call)) :
-      await this.run('remove', { ...base, spi: command.shipmentSpi }, call => this.core.remove(call));
-    return result.ok ? { status: 'ok', detail: await this.detail(result.data.container) } : { status: errors[result.error.code] };
+    if (command.type === 'reopen') {
+      const intent = canonicalKey(['reopen', command.spi]);
+      const result = await this.run('reopen', base, call => this.core.reopenContainer(call), intent);
+      return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: this.containerError(result.error) };
+    }
+    const intent = canonicalKey(['remove', command.spi, command.shipmentSpi]);
+    const result = await this.run('remove', { ...base, spi: command.shipmentSpi }, call => this.core.remove(call), intent);
+    return result.ok ? { status: 'ok', detail: await this.readAfterMutation(result.data.container) } : { status: this.containerError(result.error, true) };
   }
 
   async getDocuments(extraSpi?: string) {
@@ -319,7 +470,8 @@ export class SharedPostalAdapter implements U.PostalViewService {
       departureId: view.id, transferred: view.status === 'transferred', containers: view.containers,
       manifestEligible: view.status === 'active' && view.totalPlaces > 0 && view.containers.every(item => item.status === 'closed'),
       readyForReconciliation: view.readyForReconciliation, reconciliationRevision: state.departure?.revision ?? 0,
-      versions: [...documents(state.documents, state.printAttempts), ...additional],
+      versions: documents(state.documents, state.printAttempts),
+      ...(additional.length ? { extraVersions: additional } : {}),
     };
   }
 
@@ -476,15 +628,24 @@ export class SharedPostalAdapter implements U.PostalViewService {
     // Shared queries match exact values; existing UI supports substring and departure ID.
     const { entries } = await this.core.searchArchive({ ...(query.from ? { dateFrom: query.from } : {}), ...(query.to ? { dateTo: query.to } : {}) });
     const results: ArchiveResults = { departures: [], containers: [], documents: [] };
-    const t = query.text?.trim().toLowerCase() ?? '';
+    const rawText = query.text?.trim() ?? '';
+    const t = rawText.toLowerCase();
     const field = query.field ?? 'all';
     const match = (...values: (string | null | undefined)[]) => values.some(value => value?.toLowerCase().includes(t));
     const allows = (...keys: string[]) => field === 'all' || keys.includes(field);
+    let exactDeparture = Boolean(t && allows('departure') && entries.some(entry => entry.departure.transferredAt && entry.departure.id.toLowerCase() === t));
+    if (!exactDeparture && t && allows('departure') && (query.from || query.to)) {
+      const byId = await this.core.searchArchive({ departureId: rawText });
+      exactDeparture = byId.entries.some(entry => Boolean(entry.departure.transferredAt));
+    }
     for (const entry of entries) {
       const dep = entry.departure;
       if (!dep.transferredAt) continue;
+      if (exactDeparture && dep.id.toLowerCase() !== t) continue;
       const versions = documents(entry.documents, entry.printAttempts);
-      const general = !t || (allows('departure') && match(dep.id, dep.date, dep.date?.split('-').reverse().join('.'), dep.transferredAt.slice(0, 10)));
+      const general = !t || (allows('departure') && (exactDeparture
+        ? dep.id.toLowerCase() === t
+        : match(dep.id, dep.date, dep.date?.split('-').reverse().join('.'), dep.transferredAt.slice(0, 10))));
       const matchingDoc = versions.filter(doc => t && allows('document') && match(doc.number));
       const places = entry.containers.filter(item => (!query.direction || [item.containerDirection, item.manifestDirection].some(value => value.includes(query.direction!))) &&
         (general || allows('container') && match(item.spi) || allows('shipment') && match(...item.itemSpis) ||

@@ -1,0 +1,718 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import 'fake-indexeddb/auto';
+import { createPostalWorkspace, type DemoCatalog } from '../src/application/postal.ts';
+import { fingerprint } from '../src/application/postal-commands.ts';
+import {
+  createMockPostalService, demoSpi, type CommandResult, type ContainerView, type PostalService,
+  type Shipment,
+} from '../src/contracts/index.ts';
+import type { PlanCatalog, RegistryCatalog, TareCatalog } from '../src/domain/catalog.ts';
+import { openPostalDatabase } from '../src/infra/postal-db.ts';
+import { SharedPostalAdapter } from '../src/operator/application/adapter.ts';
+
+function load<T>(name: string): T {
+  return JSON.parse(readFileSync(new URL('../public/data/' + name + '.json', import.meta.url), 'utf8')) as T;
+}
+
+const registry = load<RegistryCatalog>('registry');
+const plan = load<PlanCatalog>('plan');
+const tare = load<TareCatalog>('tare');
+const demo = load<DemoCatalog>('demo');
+const stubPdf = async () => new TextEncoder().encode('%PDF-1.4\n%%EOF\n');
+
+let seq = 0;
+const cmd = (prefix = 'reg') => `${prefix}-${++seq}`;
+
+function unwrap<T>(result: CommandResult<T>): T {
+  assert(result.ok, result.ok ? '' : JSON.stringify(result.error));
+  return result.data;
+}
+
+async function found(service: PostalService, spi: string): Promise<Shipment> {
+  const res = await service.lookup(spi);
+  assert.equal(res.kind, 'found');
+  return res.shipment;
+}
+
+function primaryRoute<T extends { containerDirection: string; manifestDirection: string }>(routes: T[]) {
+  const match = routes.find(route => route.containerDirection === '101761' && route.manifestDirection === '108970');
+  assert(match, 'Expected primary route 101761/108970');
+  return match;
+}
+
+async function closeAndTransfer(service: PostalService, container: ContainerView) {
+  const closed = unwrap(await service.closeContainer({
+    commandId: cmd(), containerSpi: container.spi, expectedRevision: container.revision,
+    measuredGrossG: null,
+    details: {
+      contentsType: container.contentsType, containerType: container.containerType, tareModel: container.tareModel,
+      tareNumber: container.tareNumber ?? 'T-1', sealNumber: container.sealNumber ?? 'S-1',
+    },
+  }));
+  const state1 = await service.getWorkspaceState();
+  assert(state1.departure);
+  const manifest = unwrap(await service.ensureManifest({
+    commandId: cmd(), departureId: state1.departure.id, expectedRevision: state1.departure.revision,
+  })).manifest;
+  const docIds = [closed.label.id, manifest.id];
+  for (const documentId of docIds) {
+    const gen = unwrap(await service.generatePdf({ commandId: cmd(), documentId }));
+    assert.equal(gen.document.generation, 'ready');
+    const started = unwrap(await service.startPrint({ commandId: cmd(), documentId }));
+    unwrap(await service.recordPrintResult({ commandId: cmd(), attemptId: started.attempt.id, outcome: 'confirmed' }));
+  }
+  const state2 = await service.getWorkspaceState();
+  assert(state2.departure);
+  unwrap(await service.confirmReconciliation({
+    commandId: cmd(), departureId: state2.departure.id, expectedRevision: state2.departure.revision,
+    documentVersionIds: docIds, countedPlaces: 1,
+  }));
+  const transferred = unwrap(await service.transfer({
+    commandId: cmd(), departureId: state2.departure.id, expectedRevision: state2.departure.revision,
+    documentVersionIds: docIds,
+  }));
+  return { closed, transferred };
+}
+
+async function runCheck(name: string, fn: () => Promise<void>) {
+  try {
+    await fn();
+    console.log(`PASS: ${name}`);
+    return true;
+  } catch (error) {
+    console.error(`FAIL: ${name}:`, error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+
+const results: boolean[] = [];
+
+// 1. Успешная запись и сбой последующего чтения карточки (create, update, move, close, reopen, remove)
+results.push(await runCheck('1. Post-write read failure falls back to receipt data across all 6 mutations', async () => {
+  const db = await openPostalDatabase('reg-post-write-read-' + Date.now());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    let failReads = false;
+    const wrapped: PostalService = {
+      ...postal,
+      async getContainerContents(query) {
+        if (failReads) throw new Error('Simulated read failure');
+        return postal.getContainerContents(query);
+      },
+      async getWorkspaceState() {
+        if (failReads) throw new Error('Simulated workspace read failure');
+        return postal.getWorkspaceState();
+      },
+    };
+    const adapter = new SharedPostalAdapter(wrapped);
+    const catalog = await adapter.getContainerCatalog();
+    const route = primaryRoute(catalog.routes);
+
+    // create
+    failReads = true;
+    const created = await adapter.changeContainer({
+      type: 'create', commandId: cmd(),
+      draft: { departure: catalog.departure, route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'T-R1' },
+    });
+    failReads = false;
+    assert.equal(created.status, 'ok');
+    assert.equal(created.detail.container.tareNumber, 'T-R1');
+    assert.equal((await postal.getWorkspaceState()).containers.length, 1);
+
+    // second container for move
+    const catalog2 = await adapter.getContainerCatalog();
+    const second = await adapter.changeContainer({
+      type: 'create', commandId: cmd(),
+      draft: { departure: catalog2.departure, route, contents: 'Заказные', tareModelId: 'tray_standard' },
+    });
+    assert.equal(second.status, 'ok');
+
+    // assign shipment into first container while reads work
+    const item = await adapter.lookup(demoSpi.returned);
+    assert.equal(item.status, 'found');
+    const eval1 = await adapter.evaluate(item.shipment);
+    assert(eval1.previewId);
+    const assigned = await adapter.assign({
+      commandId: cmd(), previewId: eval1.previewId,
+      containerSpi: created.detail.container.spi, revision: created.detail.container.revision,
+    });
+    assert.equal(assigned.status, 'assigned');
+
+    // update with read failure
+    failReads = true;
+    const updated = await adapter.changeContainer({
+      type: 'update', commandId: cmd(), spi: assigned.operation.container.spi,
+      revision: assigned.operation.container.revision, sealNumber: 'S-R1',
+    });
+    failReads = false;
+    assert.equal(updated.status, 'ok');
+    assert.equal(updated.detail.container.sealNumber, 'S-R1');
+
+    // move with read failure
+    failReads = true;
+    const moved = await adapter.changeContainer({
+      type: 'move', commandId: cmd(), spi: updated.detail.container.spi, revision: updated.detail.container.revision,
+      shipmentSpi: demoSpi.returned, target: { spi: second.detail.container.spi, revision: second.detail.container.revision },
+    });
+    failReads = false;
+    assert.equal(moved.status, 'ok');
+    assert.equal(moved.detail.shipments.length + (moved.detail.unresolvedShipmentSpis?.length ?? 0), 0);
+    assert.equal(moved.target!.shipments.length + (moved.target!.unresolvedShipmentSpis?.length ?? 0), 1);
+
+    // close with read failure
+    failReads = true;
+    const closed = await adapter.changeContainer({
+      type: 'close', commandId: cmd(), spi: moved.target!.container.spi, revision: moved.target!.container.revision,
+    });
+    failReads = false;
+    assert.equal(closed.status, 'ok');
+    assert.equal(closed.detail.container.status, 'closed');
+    assert(closed.detail.snapshot);
+
+    // reopen with read failure
+    failReads = true;
+    const reopened = await adapter.changeContainer({
+      type: 'reopen', commandId: cmd(), spi: closed.detail.container.spi, revision: closed.detail.container.revision,
+    });
+    failReads = false;
+    assert.equal(reopened.status, 'ok');
+    assert.equal(reopened.detail.container.status, 'open');
+
+    // remove with read failure
+    failReads = true;
+    const removed = await adapter.changeContainer({
+      type: 'remove', commandId: cmd(), spi: reopened.detail.container.spi, revision: reopened.detail.container.revision,
+      shipmentSpi: demoSpi.returned,
+    });
+    failReads = false;
+    assert.equal(removed.status, 'ok');
+    assert.equal(removed.detail.shipments.length + (removed.detail.unresolvedShipmentSpis?.length ?? 0), 0);
+  } finally {
+    db.close();
+  }
+}));
+
+// 2. Смена вывоза и гонка двух вкладок
+results.push(await runCheck('2. Departure transfer notice flag & two-tab startDeparture stale_state', async () => {
+  const dbName = 'reg-two-tabs-' + Date.now();
+  const db1 = await openPostalDatabase(dbName);
+  const db2 = await openPostalDatabase(dbName);
+  try {
+    const tab1 = createPostalWorkspace(registry, plan, tare, demo, db1, stubPdf).postal;
+    const tab2 = createPostalWorkspace(registry, plan, tare, demo, db2, stubPdf).postal;
+    const adapter1 = new SharedPostalAdapter(tab1);
+
+    // Tab 1 opens create form while departure-1 is active
+    const catalogBefore = await adapter1.getContainerCatalog();
+    assert(catalogBefore.departure);
+    const route = primaryRoute(catalogBefore.routes);
+
+    // Tab 2 creates, populates, closes, prints, reconciles, transfers departure-1
+    const s = await found(tab2, demoSpi.returned);
+    const ev = await tab2.evaluate({ shipment: s });
+    assert(ev.routing.kind === 'single');
+    const opt = ev.capacityOptions.find(o => o.kind === 'new_tare' && o.tareModel === 'box_standard')!;
+    assert(opt.kind === 'new_tare');
+    const assigned = unwrap(await tab2.assign({
+      commandId: cmd(), shipment: s, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'new', tareModel: opt.tareModel, containerType: opt.containerType, contentsType: opt.contentsType },
+    }));
+    await closeAndTransfer(tab2, assigned.container);
+
+    // Case 2A: after transfer (before startDeparture), getContainerCatalog indicates transferred departure
+    const transferredCatalog = await adapter1.getContainerCatalog();
+    assert.equal(transferredCatalog.departure, undefined);
+    assert.equal(transferredCatalog.departureTransferred, true);
+
+    // Case 2B: Tab 2 starts new departure-2; Tab 1 submits old departure-1 ID -> must return stale_state!
+    const startedNext = unwrap(await tab2.startDeparture({ commandId: cmd() }));
+    assert(startedNext.departure && startedNext.departure.id !== catalogBefore.departure.id);
+
+    const staleAttempt = await tab1.createContainer({
+      commandId: cmd(),
+      departureId: catalogBefore.departure.id,
+      expectedDepartureRevision: catalogBefore.departure.revision,
+      pair: { ...route, sourceRows: [4781] },
+      contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: 'TAB1-T',
+    });
+    assert(!staleAttempt.ok && staleAttempt.error.code === 'stale_state' && staleAttempt.error.entity === 'departure');
+    assert.equal(staleAttempt.error.actualVersionOrRevision, startedNext.departure.id);
+
+    const refreshedCatalog = await adapter1.getContainerCatalog();
+    assert.equal(refreshedCatalog.departure?.id, startedNext.departure.id);
+    const reconfirmed = await adapter1.changeContainer({
+      type: 'create', commandId: cmd(),
+      draft: { departure: refreshedCatalog.departure, route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'TAB1-T' },
+    });
+    assert.equal(reconfirmed.status, 'ok');
+    assert.equal(reconfirmed.detail.container.tareNumber, 'TAB1-T');
+  } finally {
+    db1.close();
+    db2.close();
+  }
+}));
+
+// 3a. Идемпотентность повторов после неопределённого исхода и обновления ревизии через focus
+results.push(await runCheck('3a. Idempotency retries (create/update/discard/saveManual) after uncertain throw + focus revision bump', async () => {
+  const db = await openPostalDatabase('reg-idempotency-' + Date.now());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const calls: Record<string, unknown[]> = { createContainer: [], updateContainerDetails: [], discardEmptyContainer: [], saveManual: [] };
+    let failOnce: string | null = null;
+    const flaky: PostalService = {
+      ...postal,
+      async createContainer(c) {
+        calls.createContainer!.push(structuredClone(c));
+        const res = await postal.createContainer(c);
+        if (failOnce === 'createContainer') { failOnce = null; throw new Error('uncertain'); }
+        return res;
+      },
+      async updateContainerDetails(c) {
+        calls.updateContainerDetails!.push(structuredClone(c));
+        const res = await postal.updateContainerDetails(c);
+        if (failOnce === 'updateContainerDetails') { failOnce = null; throw new Error('uncertain'); }
+        return res;
+      },
+      async discardEmptyContainer(c) {
+        calls.discardEmptyContainer!.push(structuredClone(c));
+        const res = await postal.discardEmptyContainer(c);
+        if (failOnce === 'discardEmptyContainer') { failOnce = null; throw new Error('uncertain'); }
+        return res;
+      },
+      async saveManual(c) {
+        calls.saveManual!.push(structuredClone(c));
+        const res = await postal.saveManual(c);
+        if (failOnce === 'saveManual') { failOnce = null; throw new Error('uncertain'); }
+        return res;
+      },
+    };
+    const adapter = new SharedPostalAdapter(flaky);
+    const cat = await adapter.getContainerCatalog();
+    const route = primaryRoute(cat.routes);
+    const draft = { departure: cat.departure!, route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'IDEM-1' };
+
+    // createContainer uncertain -> focus bumps departure revision -> retry same intent
+    failOnce = 'createContainer';
+    await assert.rejects(adapter.changeContainer({ type: 'create', commandId: 'c-1', draft }), /uncertain/);
+    const catAfter = await adapter.getContainerCatalog();
+    assert.equal(catAfter.departure!.revision, cat.departure!.revision + 1);
+    const retryCreate = await adapter.changeContainer({
+      type: 'create', commandId: 'c-2-new-click', draft: { ...draft, departure: catAfter.departure! },
+    });
+    assert.equal(retryCreate.status, 'ok');
+    assert.deepEqual(calls.createContainer![1], calls.createContainer![0]);
+    assert.equal((await adapter.listContainers()).length, 1);
+
+    // new action after completed command gets new commandId
+    const secondCreate = await adapter.changeContainer({
+      type: 'create', commandId: 'c-3-distinct', draft: { ...draft, departure: (await adapter.getContainerCatalog()).departure! },
+    });
+    assert.equal(secondCreate.status, 'ok');
+    assert.equal((await adapter.listContainers()).length, 2);
+
+    // new input after uncertain throw gets new commandId
+    failOnce = 'createContainer';
+    await assert.rejects(adapter.changeContainer({
+      type: 'create', commandId: 'c-4-a', draft: { ...draft, tareNumber: 'NEW-INPUT-A', departure: (await adapter.getContainerCatalog()).departure! },
+    }), /uncertain/);
+    const changedInput = await adapter.changeContainer({
+      type: 'create', commandId: 'c-4-b', draft: { ...draft, tareNumber: 'NEW-INPUT-B', departure: (await adapter.getContainerCatalog()).departure! },
+    });
+    assert.equal(changedInput.status, 'ok');
+    assert.notEqual((calls.createContainer!.at(-1) as { commandId: string }).commandId, 'c-4-a');
+
+    // updateContainerDetails uncertain -> revision bumped -> retry same intent
+    const spi = retryCreate.detail.container.spi;
+    failOnce = 'updateContainerDetails';
+    await assert.rejects(adapter.changeContainer({
+      type: 'update', commandId: 'u-1', spi, revision: retryCreate.detail.container.revision, sealNumber: 'S-99',
+    }), /uncertain/);
+    const freshAfterUpdate = (await adapter.getContainer(spi))!;
+    assert.equal(freshAfterUpdate.container.revision, retryCreate.detail.container.revision + 1);
+    const retryUpdate = await adapter.changeContainer({
+      type: 'update', commandId: 'u-2-new-click', spi, revision: freshAfterUpdate.container.revision, sealNumber: 'S-99',
+    });
+    assert.equal(retryUpdate.status, 'ok');
+    assert.deepEqual(calls.updateContainerDetails![1], calls.updateContainerDetails![0]);
+    assert.equal(retryUpdate.detail.container.revision, freshAfterUpdate.container.revision);
+
+    // discardEmptyContainer uncertain -> retry even with updated/different revision
+    failOnce = 'discardEmptyContainer';
+    await assert.rejects(adapter.changeContainer({
+      type: 'discard', commandId: 'd-1', spi, revision: retryUpdate.detail.container.revision,
+    }), /uncertain/);
+    const retryDiscard = await adapter.changeContainer({
+      type: 'discard', commandId: 'd-2-new-click', spi, revision: retryUpdate.detail.container.revision + 5,
+    });
+    assert.equal(retryDiscard.status, 'discarded');
+    assert.deepEqual(calls.discardEmptyContainer![1], calls.discardEmptyContainer![0]);
+
+    // saveManual uncertain -> retry same intent
+    const manualInput = {
+      spi: demoSpi.missing, origin: 'return' as const, kind: 'letter' as const, category: 'declared_value' as const,
+      weightG: 24, postalIndex: '101760', countryCode: '643',
+      permissionGrounds: { operatorConfirmed: true as const, basisCode: 'synthetic_demo_confirmation' as const },
+    };
+    failOnce = 'saveManual';
+    await assert.rejects(adapter.saveManual(manualInput), /uncertain/);
+    const retryManual = await adapter.saveManual(manualInput);
+    assert.equal(retryManual.status, 'found');
+    assert.deepEqual(calls.saveManual![1], calls.saveManual![0]);
+
+    // command_id_conflict on changed body
+    const conflictRes = await postal.createContainer({
+      commandId: 'c-1', departureId: cat.departure!.id, expectedDepartureRevision: cat.departure!.revision,
+      pair: { ...route, sourceRows: [4781] }, contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: 'OTHER',
+    });
+    assert(!conflictRes.ok && conflictRes.error.code === 'command_id_conflict');
+  } finally {
+    db.close();
+  }
+}));
+
+// 3b. Коллизия null и NaN в fingerprint + совместимость со старыми квитанциями
+results.push(await runCheck('3b. Fingerprint separates null vs NaN/Infinity and stays compatible with legacy receipts', async () => {
+  const db = await openPostalDatabase('reg-fingerprint-' + Date.now());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    assert.notEqual(fingerprint({ measuredGrossG: null }), fingerprint({ measuredGrossG: NaN }));
+    assert.notEqual(fingerprint({ measuredGrossG: null }), fingerprint({ measuredGrossG: Infinity }));
+    assert.notEqual(fingerprint({ measuredGrossG: NaN }), fingerprint({ measuredGrossG: 'NaN' }));
+
+    const item = await found(postal, demoSpi.returned);
+    const ev = await postal.evaluate({ shipment: item });
+    assert(ev.routing.kind === 'single');
+    const c = unwrap(await postal.assign({
+      commandId: cmd(), shipment: item, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'new', tareModel: 'box_standard', containerType: 'box', contentsType: 'registered' },
+    })).container;
+    const closeCmd = {
+      commandId: 'close-null-nan', containerSpi: c.spi, expectedRevision: c.revision,
+      details: { contentsType: c.contentsType, containerType: c.containerType, tareModel: c.tareModel, tareNumber: null, sealNumber: null },
+      measuredGrossG: null as number | null,
+    };
+    unwrap(await postal.closeContainer(closeCmd));
+    const nanConflict = await postal.closeContainer({ ...closeCmd, measuredGrossG: Number.NaN });
+    assert(!nanConflict.ok && nanConflict.error.code === 'command_id_conflict');
+
+    // compatibility with legacy JSON.stringify receipt (including discardedContainerSpi-only receipt)
+    const legacyDiscardCmd = { commandId: 'legacy-discard-1', containerSpi: '2611301140009999', expectedRevision: 0 };
+    const legacyFingerprint = JSON.stringify(['discardEmptyContainer', legacyDiscardCmd], (_, v) =>
+      v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)))
+        : v);
+    const dep = (await postal.getWorkspaceState()).departure!;
+    await db.write(async tx => {
+      await tx.add('receipts', {
+        commandId: legacyDiscardCmd.commandId,
+        fingerprint: legacyFingerprint,
+        result: { discardedContainerSpi: legacyDiscardCmd.containerSpi, departure: dep },
+      });
+    });
+    const replayedLegacy = unwrap(await postal.discardEmptyContainer(legacyDiscardCmd));
+    assert.equal(replayedLegacy.containerSpi, legacyDiscardCmd.containerSpi);
+  } finally {
+    db.close();
+  }
+}));
+
+// 4. Архив (точный поиск по полному ID среди двух вывозов одного дня) и прямой архивный ярлык
+results.push(await runCheck('4. Archive exact departureId search across 2 same-day departures & direct archived label link', async () => {
+  const db = await openPostalDatabase('reg-archive-' + Date.now());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const adapter = new SharedPostalAdapter(postal);
+
+    // Departure 1: assign, close, reopen (creates superseded v1), close again (v2), transfer
+    const s1 = await found(postal, demoSpi.returned);
+    const ev1 = await postal.evaluate({ shipment: s1 });
+    assert(ev1.routing.kind === 'single');
+    const c1 = unwrap(await postal.assign({
+      commandId: cmd(), shipment: s1, previewId: ev1.previewId, pair: ev1.routing.pair,
+      target: { kind: 'new', tareModel: 'box_standard', containerType: 'box', contentsType: 'registered' },
+    })).container;
+    const closed1v1 = unwrap(await postal.closeContainer({
+      commandId: cmd(), containerSpi: c1.spi, expectedRevision: c1.revision, measuredGrossG: null,
+      details: { contentsType: c1.contentsType, containerType: c1.containerType, tareModel: c1.tareModel, tareNumber: 'T1', sealNumber: null },
+    }));
+    const reopened1 = unwrap(await postal.reopenContainer({
+      commandId: cmd(), containerSpi: c1.spi, expectedRevision: closed1v1.container.revision,
+    })).container;
+    const { transferred: t1 } = await closeAndTransfer(postal, reopened1);
+    const dep1Id = t1.departure.id;
+
+    // Departure 2 (same day! ID starts with dep1Id + '-2')
+    unwrap(await postal.startDeparture({ commandId: cmd() }));
+    const s2 = await found(postal, demoSpi.redirected);
+    const ev2 = await postal.evaluate({ shipment: s2 });
+    assert(ev2.routing.kind === 'single');
+    const c2 = unwrap(await postal.assign({
+      commandId: cmd(), shipment: s2, previewId: ev2.previewId, pair: ev2.routing.pair,
+      target: { kind: 'new', tareModel: 'bag_standard_10kg', containerType: 'bag', contentsType: 'registered' },
+    })).container;
+    const { transferred: t2 } = await closeAndTransfer(postal, c2);
+    const dep2Id = t2.departure.id;
+    assert(dep2Id.startsWith(dep1Id));
+
+    // Departure 3 (active, revision > 0)
+    unwrap(await postal.startDeparture({ commandId: cmd() }));
+    const cat3 = await adapter.getContainerCatalog();
+    await adapter.changeContainer({
+      type: 'create', commandId: cmd(),
+      draft: { departure: cat3.departure, route: primaryRoute(cat3.routes), contents: 'Заказные', tareModelId: 'box_standard' },
+    });
+
+    // Exact search for dep1Id must return ONLY dep1Id
+    const exact1 = await adapter.searchArchive({ text: dep1Id, field: 'all' });
+    assert.deepEqual(exact1.departures.map(d => d.id), [dep1Id]);
+    const exact1Field = await adapter.searchArchive({ text: dep1Id, field: 'departure' });
+    assert.deepEqual(exact1Field.departures.map(d => d.id), [dep1Id]);
+    const exact2 = await adapter.searchArchive({ text: dep2Id, field: 'all' });
+    assert.deepEqual(exact2.departures.map(d => d.id), [dep2Id]);
+
+    // Substring & date search still return both
+    const byDate = await adapter.searchArchive({ text: '2026-11-30' });
+    assert.equal(byDate.departures.length, 2);
+    const byPrefix = await adapter.searchArchive({ text: 'departure-114000' });
+    assert.equal(byPrefix.departures.length, 2);
+    const byItem = await adapter.searchArchive({ text: demoSpi.returned, field: 'shipment' });
+    assert.deepEqual(byItem.departures.map(d => d.id), [dep1Id]);
+
+    // Direct link to archived label (#documents/<c1.spi>) must NOT pollute current departure's versions/history
+    const docsForArchived = await adapter.getDocuments(c1.spi);
+    assert.equal(docsForArchived.versions.filter(v => v.actuality === 'superseded').length, 0);
+    assert.equal(docsForArchived.versions.some(v => v.ownerId === c1.spi), false);
+    assert(docsForArchived.extraVersions?.some(v => v.id === closed1v1.label.id && v.actuality === 'superseded'));
+    const archiveDetail1 = await adapter.getArchiveDetail(dep1Id);
+    assert(archiveDetail1?.history.some(v => v.id === closed1v1.label.id));
+  } finally {
+    db.close();
+  }
+}));
+
+// 5. Контракт ёмкостей
+results.push(await runCheck('5. Container contract: tareRequirements, required fields from catalog, closed error, empty update, no dep rev bump', async () => {
+  const customTare: TareCatalog = structuredClone(tare);
+  customTare.models.box_standard.requiresTareNumber = true;
+  customTare.models.box_standard.requiresSealNumber = true;
+  const db = await openPostalDatabase('reg-contract-' + Date.now());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, customTare, demo, db, stubPdf);
+    const adapter = new SharedPostalAdapter(postal);
+
+    const catalogs = await postal.getCatalogs();
+    const boxModel = catalogs.tareModels.find(m => m.tareModel === 'box_standard')!;
+    assert.equal(boxModel.requiresTareNumber, true);
+    assert.equal(boxModel.requiresSealNumber, true);
+    // Demo catalog keeps optional ('при наличии')
+    const demoDb = await openPostalDatabase('reg-demo-tare-' + Date.now());
+    try {
+      const demoPostal = createPostalWorkspace(registry, plan, tare, demo, demoDb, stubPdf).postal;
+      const demoBox = (await demoPostal.getCatalogs()).tareModels.find(m => m.tareModel === 'box_standard')!;
+      assert.equal(demoBox.requiresTareNumber, false);
+      assert.equal(demoBox.requiresSealNumber, false);
+    } finally {
+      demoDb.close();
+    }
+
+    const pair = primaryRoute(catalogs.directions);
+    const depBefore = (await postal.getWorkspaceState()).departure!;
+
+    // createContainer without required tare/seal fails with validation_error
+    const missingReq = await postal.createContainer({
+      commandId: cmd(), departureId: depBefore.id, expectedDepartureRevision: depBefore.revision,
+      pair, contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: '   ', sealNumber: null,
+    });
+    assert(!missingReq.ok && missingReq.error.code === 'validation_error');
+    assert(missingReq.error.fields.includes('tareNumber') && missingReq.error.fields.includes('sealNumber'));
+
+    // assign(new) without required tare/seal fails with validation_error
+    const s = await found(postal, demoSpi.returned);
+    const ev = await postal.evaluate({ shipment: s });
+    assert(ev.routing.kind === 'single');
+    const missingAssign = await postal.assign({
+      commandId: cmd(), shipment: s, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'new', containerType: 'box', tareModel: 'box_standard', contentsType: 'registered', tareNumber: null, sealNumber: null },
+    });
+    assert(!missingAssign.ok && missingAssign.error.code === 'validation_error');
+
+    // valid createContainer
+    const created = unwrap(await postal.createContainer({
+      commandId: cmd(), departureId: depBefore.id, expectedDepartureRevision: depBefore.revision,
+      pair, contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: 'REQ-T', sealNumber: 'REQ-S',
+    }));
+
+    // getContainer exposes tareRequirements
+    const detail = await adapter.getContainer(created.container.spi);
+    assert.deepEqual(detail?.tareRequirements, { requiresTareNumber: true, requiresSealNumber: true });
+
+    // empty updateContainerDetails rejected
+    const emptyUpdate = await postal.updateContainerDetails({
+      commandId: cmd(), containerSpi: created.container.spi, expectedRevision: created.container.revision, changes: {},
+    });
+    assert(!emptyUpdate.ok && emptyUpdate.error.code === 'validation_error');
+    const emptyUndefUpdate = await postal.updateContainerDetails({
+      commandId: cmd(), containerSpi: created.container.spi, expectedRevision: created.container.revision, changes: { tareNumber: undefined },
+    });
+    assert(!emptyUndefUpdate.ok && emptyUndefUpdate.error.code === 'validation_error');
+
+    // clearing required tareNumber rejected
+    const clearRequired = await postal.updateContainerDetails({
+      commandId: cmd(), containerSpi: created.container.spi, expectedRevision: created.container.revision, changes: { tareNumber: '' },
+    });
+    assert(!clearRequired.ok && clearRequired.error.code === 'validation_error');
+
+    // valid updateContainerDetails must NOT bump departure revision
+    const depRevBeforeUpdate = (await postal.getWorkspaceState()).departure!.revision;
+    const validUpdate = unwrap(await postal.updateContainerDetails({
+      commandId: cmd(), containerSpi: created.container.spi, expectedRevision: created.container.revision, changes: { tareNumber: 'REQ-T2' },
+    }));
+    assert.equal(validUpdate.departure.revision, depRevBeforeUpdate);
+
+    // concurrent createContainer using depRevBeforeUpdate still succeeds!
+    const concurrentCreate = await postal.createContainer({
+      commandId: cmd(), departureId: depBefore.id, expectedDepartureRevision: depRevBeforeUpdate,
+      pair, contentsType: 'registered', containerType: 'tray', tareModel: 'tray_standard',
+    });
+    assert(concurrentCreate.ok);
+
+    // closed container update / discard via adapter returns 'closed'
+    const assigned = unwrap(await postal.assign({
+      commandId: cmd(), shipment: s, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'existing', containerSpi: validUpdate.container.spi, expectedRevision: validUpdate.container.revision },
+    })).container;
+    const missingCloseReq = await postal.closeContainer({
+      commandId: cmd(), containerSpi: assigned.spi, expectedRevision: assigned.revision, measuredGrossG: null,
+      details: { contentsType: assigned.contentsType, containerType: assigned.containerType, tareModel: assigned.tareModel, tareNumber: '', sealNumber: 'REQ-S' },
+    });
+    assert(!missingCloseReq.ok && missingCloseReq.error.code === 'validation_error');
+
+    const closed = unwrap(await postal.closeContainer({
+      commandId: cmd(), containerSpi: assigned.spi, expectedRevision: assigned.revision, measuredGrossG: null,
+      details: { contentsType: assigned.contentsType, containerType: assigned.containerType, tareModel: assigned.tareModel, tareNumber: 'REQ-T2', sealNumber: 'REQ-S' },
+    })).container;
+
+    assert.equal((await adapter.changeContainer({
+      type: 'update', commandId: cmd(), spi: closed.spi, revision: closed.revision, tareNumber: 'X',
+    })).status, 'closed');
+    assert.equal((await adapter.changeContainer({
+      type: 'discard', commandId: cmd(), spi: closed.spi, revision: closed.revision,
+    })).status, 'closed');
+  } finally {
+    db.close();
+  }
+}));
+
+// 6. Чтение состава без snapshotId, параллельное переоткрытие, старые снимки без items
+results.push(await runCheck('6. getContainerContents closed without snapshotId, parallel reopen, immutable & legacy closures', async () => {
+  const dbName = 'reg-contents-' + Date.now();
+  const db1 = await openPostalDatabase(dbName);
+  const db2 = await openPostalDatabase(dbName);
+  try {
+    const postal1 = createPostalWorkspace(registry, plan, tare, demo, db1, stubPdf).postal;
+    const postal2 = createPostalWorkspace(registry, plan, tare, demo, db2, stubPdf).postal;
+    const adapter1 = new SharedPostalAdapter(postal1);
+
+    const s = await found(postal1, demoSpi.returned);
+    const ev = await postal1.evaluate({ shipment: s });
+    assert(ev.routing.kind === 'single');
+    const c = unwrap(await postal1.assign({
+      commandId: cmd(), shipment: s, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'new', tareModel: 'box_standard', containerType: 'box', contentsType: 'registered' },
+    })).container;
+    const closed = unwrap(await postal1.closeContainer({
+      commandId: cmd(), containerSpi: c.spi, expectedRevision: c.revision, measuredGrossG: 75,
+      details: { contentsType: c.contentsType, containerType: c.containerType, tareModel: c.tareModel, tareNumber: 'T', sealNumber: null },
+    })).container;
+
+    // getContainerContents without snapshotId on closed container must return ClosedContainerSnapshot
+    const contentsWithoutSnapshot = await postal1.getContainerContents({ containerSpi: c.spi });
+    assert(contentsWithoutSnapshot);
+    assert('closedAt' in contentsWithoutSnapshot.container, 'Expected ClosedContainerSnapshot when snapshotId omitted');
+    assert.equal(contentsWithoutSnapshot.container.documentGrossG, 75);
+    assert.equal(contentsWithoutSnapshot.items.length, 1);
+
+    // parallel reopen & read must never return torn state
+    const [readDetail, reopenRes] = await Promise.all([
+      adapter1.getContainer(c.spi),
+      postal2.reopenContainer({ commandId: cmd(), containerSpi: c.spi, expectedRevision: closed.revision }),
+    ]);
+    assert(reopenRes.ok);
+    assert(readDetail);
+    if (readDetail.container.status === 'closed') {
+      assert(readDetail.snapshot && readDetail.snapshot.id === closed.snapshotId);
+    } else {
+      assert.equal(readDetail.container.status, 'open');
+      assert.equal(readDetail.snapshot, undefined);
+    }
+
+    // Legacy closure without items field
+    const closed2 = unwrap(await postal1.closeContainer({
+      commandId: cmd(), containerSpi: c.spi, expectedRevision: reopenRes.data.container.revision, measuredGrossG: null,
+      details: { contentsType: c.contentsType, containerType: c.containerType, tareModel: c.tareModel, tareNumber: 'T2', sealNumber: null },
+    })).container;
+    await db1.write(async tx => {
+      const legacy2 = await tx.get('closures', closed2.snapshotId);
+      assert(legacy2);
+      delete legacy2.items;
+      await tx.put('closures', legacy2);
+    });
+    const legacyReadNoSnap = await postal1.getContainerContents({ containerSpi: c.spi });
+    assert(legacyReadNoSnap && 'closedAt' in legacyReadNoSnap.container && legacyReadNoSnap.items.length === 1);
+    const reopenedLegacy = unwrap(await postal1.reopenContainer({
+      commandId: cmd(), containerSpi: c.spi, expectedRevision: closed2.revision,
+    })).container;
+    unwrap(await postal1.remove({
+      commandId: cmd(), spi: demoSpi.returned, containerSpi: c.spi, expectedRevision: reopenedLegacy.revision,
+    }));
+    const historicalAfterRemove = await postal1.getContainerContents({ containerSpi: c.spi, snapshotId: closed2.snapshotId });
+    assert.equal(historicalAfterRemove?.items.length, 1);
+    assert.equal(historicalAfterRemove?.items[0]?.shipment.spi, demoSpi.returned);
+  } finally {
+    db1.close();
+    db2.close();
+  }
+}));
+
+// 7. Экран «Обработка» (missingFields cleanup) и контрактный мок Phase 06
+results.push(await runCheck('7. Processing missingFields cleared after index fix & mock service implements full PostalService', async () => {
+  const mock: PostalService = createMockPostalService();
+  const mockAdapter = new SharedPostalAdapter(mock);
+  const missingLookup = await mockAdapter.lookup('IN261116900008');
+  assert.equal(missingLookup.status, 'found');
+  assert(missingLookup.shipment.missingFields?.includes('индекс назначения'));
+  const fixedEval = await mockAdapter.evaluate({ ...missingLookup.shipment, postalIndex: '101760' });
+  assert.equal(fixedEval.status, 'allowed');
+  assert.deepEqual(fixedEval.missingFields, []);
+  const noRouteEval = await mockAdapter.evaluate({ ...missingLookup.shipment, postalIndex: '000000' });
+  assert.equal(noRouteEval.status, 'no_route');
+  assert.deepEqual(noRouteEval.missingFields, []);
+
+  // Verify full Phase 06 mock methods work
+  const cat = await mock.getCatalogs();
+  assert(cat.departureId && cat.directions.length > 0 && cat.tareModels.length > 0);
+  const state = await mock.getWorkspaceState();
+  const created = unwrap(await mock.createContainer({
+    commandId: cmd(), departureId: state.departure!.id, expectedDepartureRevision: state.departure!.revision,
+    pair: primaryRoute(cat.directions), contentsType: 'registered', containerType: 'box', tareModel: 'box_standard', tareNumber: 'M-1',
+  }));
+  const updated = unwrap(await mock.updateContainerDetails({
+    commandId: cmd(), containerSpi: created.container.spi, expectedRevision: created.container.revision,
+    changes: { sealNumber: 'M-S1' },
+  }));
+  assert.equal(updated.container.sealNumber, 'M-S1');
+  const emptyUpd = await mock.updateContainerDetails({
+    commandId: cmd(), containerSpi: updated.container.spi, expectedRevision: updated.container.revision,
+    changes: {},
+  });
+  assert(!emptyUpd.ok && emptyUpd.error.code === 'validation_error');
+  const contents = await mock.getContainerContents({ containerSpi: updated.container.spi });
+  assert.equal(contents?.container.spi, updated.container.spi);
+}));
+
+if (!results.every(Boolean)) {
+  process.exitCode = 1;
+} else {
+  console.log('All targeted regressions: OK');
+}

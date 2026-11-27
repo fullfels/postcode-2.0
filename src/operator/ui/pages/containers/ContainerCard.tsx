@@ -17,29 +17,36 @@ const panelLabels = {
   remove: 'Исключить отправление?', move: 'Перенос отправления', discard: 'Убрать пустую ёмкость?',
 };
 
-export function ContainerCard({ service, spi }: { service: PostalViewService; spi: string }) {
+export function ContainerCard({ service, spi, initialDetail }: { service: PostalViewService; spi: string; initialDetail?: ContainerDetail | undefined }) {
   const focusRevision = useWorkspaceFocus(service);
   const [archiveId, setArchiveId] = useState<string>();
-  const [detail, setDetail] = useState<ContainerDetail | null>();
+  const [detail, setDetail] = useState<ContainerDetail | null | undefined>(initialDetail);
   const [panel, setPanel] = useState<Panel>();
   const [menu, setMenu] = useState('');
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState(initialDetail ? 'Ёмкость создана' : '');
   const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const lock = useRef(false);
+  const hasDetail = useRef(Boolean(initialDetail));
+  hasDetail.current = Boolean(detail);
 
   useEffect(() => {
     let active = true;
     void service.getArchiveForContainer(spi).then(id => { if (active) setArchiveId(id); }, () => {});
-    void service.getContainer(spi).then(value => { if (active) setDetail(value ?? null); }, () => {
-      if (active) { setDetail(null); setError('Не удалось загрузить ёмкость.'); }
+    if (initialDetail && focusRevision === 0 && refresh === 0) return () => { active = false; };
+    void service.getContainer(spi).then(value => {
+      if (active) { setError(''); setDetail(value ?? null); }
+    }, () => {
+      if (active && !hasDetail.current) { setDetail(null); setError('Не удалось загрузить ёмкость.'); }
     });
     return () => { active = false; };
-  }, [service, spi, focusRevision]);
+  }, [service, spi, focusRevision, refresh, initialDetail]);
 
   if (!detail) return <div className="containers-page"><a className="back-link" href="#containers">‹ Все ёмкости</a>
-    <p role={detail === null ? 'alert' : 'status'}>{error || (detail === null ? 'Ёмкость не найдена.' : 'Загрузка ёмкости…')}</p></div>;
+    <p role={detail === null ? 'alert' : 'status'}>{error || (detail === null ? 'Ёмкость не найдена.' : 'Загрузка ёмкости…')}</p>
+    {detail === null && error && <button type="button" onClick={() => setRefresh(value => value + 1)}>Обновить</button>}</div>;
   const { container, shipments, tareRequirements, unresolvedShipmentSpis = [] } = detail;
   const itemCount = shipments.length + unresolvedShipmentSpis.length;
   const unresolved = unresolvedShipmentSpis.filter(item => item.includes(search.trim().toUpperCase()));
@@ -67,7 +74,7 @@ export function ContainerCard({ service, spi }: { service: PostalViewService; sp
       if (result.status !== 'ok') {
         setError(containerErrors[result.status]);
         if (result.status === 'stale_state') {
-          const fresh = await service.getContainer(spi);
+          const fresh = await service.getContainer(spi).catch(() => undefined);
           if (fresh) setDetail(fresh);
         }
         return;

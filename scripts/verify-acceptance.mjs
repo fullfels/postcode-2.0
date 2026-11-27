@@ -549,6 +549,290 @@ async function testBrowser(name) {
       await checkRoute(page, '101761', '108970');
       await assertHealthy(errors);
     });
+    await test(17, async () => {
+      const { page, errors } = await fresh();
+      await page.evaluate(() => {
+        window.__armReadFail = false;
+        window.__failReadonly = false;
+        const orig = IDBDatabase.prototype.transaction;
+        window.__origIdbTransaction = orig;
+        IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+          if (window.__failReadonly && mode === 'readonly') {
+            throw new DOMException('Simulated post-write read failure', 'UnknownError');
+          }
+          const tx = orig.call(this, storeNames, mode, options);
+          if (window.__armReadFail && mode === 'readwrite') {
+            tx.addEventListener('complete', () => {
+              window.__armReadFail = false;
+              window.__failReadonly = true;
+            });
+          }
+          return tx;
+        };
+      });
+      await hash(page, '#containers/new');
+      await page.getByLabel('Вид тары', { exact: true }).selectOption({ label: 'Коробка' });
+      await page.getByLabel('Модель тары', { exact: true }).selectOption({ label: 'Стандартная' });
+      await page.getByLabel('Направление ёмкости', { exact: true }).selectOption('101761');
+      await page.getByLabel('Направление накладной', { exact: true }).selectOption('108970');
+      await page.getByLabel('Вид вложения', { exact: true }).selectOption({ label: 'Заказные' });
+      await page.getByLabel(/Номер тары/).fill('POST-WRITE-17');
+      await page.evaluate(() => { window.__armReadFail = true; });
+      await button(page, 'Создать ёмкость');
+      await page.getByRole('heading', { name: 'Ёмкость ' + containerSpi(1) }).waitFor();
+      await see(page, 'Ёмкость создана');
+      await see(page, 'POST-WRITE-17');
+      assert.equal(await page.getByRole('alert').count(), 0);
+      const countAfterCreate = await page.evaluate(() => new Promise((resolve, reject) => {
+        window.__failReadonly = false;
+        const req = indexedDB.open('outgoing-post-office');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          try {
+            const tx = db.transaction('containers', 'readonly');
+            const countReq = tx.objectStore('containers').count();
+            countReq.onsuccess = () => { db.close(); resolve(countReq.result); };
+            countReq.onerror = () => { db.close(); reject(countReq.error); };
+          } catch (error) {
+            db.close();
+            reject(error);
+          }
+        };
+      }));
+      assert.equal(countAfterCreate, 1);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await button(page, 'Изменить реквизиты');
+      const edit = page.getByRole('dialog', { name: 'Реквизиты тары' });
+      await edit.getByLabel(/Номер пломбы/).fill('SEAL-WRITE-17');
+      await page.evaluate(() => { window.__armReadFail = true; });
+      await button(edit, 'Сохранить реквизиты');
+      await see(page, 'Реквизиты сохранены');
+      await see(page, 'SEAL-WRITE-17');
+      await page.evaluate(() => { window.__failReadonly = false; });
+      await page.reload();
+      await see(page, 'POST-WRITE-17');
+      await see(page, 'SEAL-WRITE-17');
+      await hash(page, '#containers');
+      await see(page, 'Найдено: 1');
+      assert.equal(await page.locator('.containers-page tbody tr').count(), 1);
+      await assertHealthy(errors);
+    });
+    await test(18, async () => {
+      const { page, errors } = await fresh();
+      await create(page, spis.returned, 'Коробка', 'Стандартная');
+      await closeContainer(page, containerSpi(1));
+      await hash(page, '#documents');
+      await generate(page, 1);
+      await print(page, docRow(page, 1), 'Печать');
+      await generate(page, 0);
+      await print(page, docRow(page, 0), 'Печать');
+
+      const tab2 = await context.newPage();
+      tab2.setDefaultTimeout(9000);
+      tab2.on('pageerror', error => errors.push(error.message));
+      try {
+        await tab2.goto(new URL('#dispatch', address).href);
+        await tab2.getByRole('heading', { name: 'Вывоз', exact: true }).waitFor();
+        await reconcile(tab2, '1');
+        await button(tab2, 'Подтвердить передачу');
+        await button(tab2.getByRole('dialog', { name: 'Подтвердить передачу' }), 'Передать водителю');
+        await see(tab2, 'Вывоз передан водителю');
+
+        // 18a: after transfer, create form explains new departure must be started and disables submit
+        await hash(page, '#containers/new');
+        await see(page, /Текущий вывоз передан\. Чтобы создать ёмкость, начните новый вывоз/);
+        assert(await page.getByRole('button', { name: 'Создать ёмкость' }).isDisabled());
+
+        // Start dep 2 in tab2, open form in tab1 and fill fields without submitting
+        await button(tab2, 'Начать новый вывоз');
+        await see(tab2, 'Физических мест пока нет');
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await see(page, /Текущий вывоз:/);
+        const oldDepId = await page.locator('.containers-page strong.mono').first().textContent();
+        assert(oldDepId);
+        await page.getByLabel('Вид тары', { exact: true }).selectOption({ label: 'Коробка' });
+        await page.getByLabel('Модель тары', { exact: true }).selectOption({ label: 'Стандартная' });
+        await page.getByLabel('Направление ёмкости', { exact: true }).selectOption('101761');
+        await page.getByLabel('Направление накладной', { exact: true }).selectOption('108970');
+        await page.getByLabel('Вид вложения', { exact: true }).selectOption({ label: 'Заказные' });
+        await page.getByLabel(/Номер тары/).fill('TAB1-TARE');
+        await page.getByLabel(/Номер пломбы/).fill('TAB1-SEAL');
+
+        // 18b: tab2 completes & transfers dep 2 and starts dep 3 while tab1 holds oldDepId
+        await hash(tab2, '#processing');
+        await create(tab2, spis.redirect, 'Коробка', 'Стандартная');
+        await closeContainer(tab2, containerSpi(3));
+        await hash(tab2, '#documents');
+        await generate(tab2, 1);
+        await print(tab2, docRow(tab2, 1), 'Печать');
+        await generate(tab2, 0);
+        await print(tab2, docRow(tab2, 0), 'Печать');
+        await hash(tab2, '#dispatch');
+        await reconcile(tab2, '1');
+        await button(tab2, 'Подтвердить передачу');
+        await button(tab2.getByRole('dialog', { name: 'Подтвердить передачу' }), 'Передать водителю');
+        await see(tab2, 'Вывоз передан водителю');
+        await button(tab2, 'Начать новый вывоз');
+        await see(tab2, 'Физических мест пока нет');
+
+        // Tab1 submits with old departure -> stale_state, preserves fields, updates current departure, retries cleanly
+        await button(page, 'Создать ёмкость');
+        await see(page, 'Данные изменились. Проверьте актуальное состояние и повторите действие.');
+        assert.equal(await page.getByLabel(/Номер тары/).inputValue(), 'TAB1-TARE');
+        assert.equal(await page.getByLabel(/Номер пломбы/).inputValue(), 'TAB1-SEAL');
+        await page.waitForFunction(prev => {
+          const text = document.querySelector('.containers-page strong.mono')?.textContent;
+          return Boolean(text && text !== prev);
+        }, oldDepId);
+        await button(page, 'Создать ёмкость');
+        await page.getByRole('heading', { name: 'Ёмкость ' + containerSpi(5) }).waitFor();
+        await see(page, 'TAB1-TARE');
+        await see(page, 'TAB1-SEAL');
+      } finally {
+        await tab2.close();
+      }
+      await assertHealthy(errors);
+    });
+    await test(19, async () => {
+      const { page, errors } = await fresh();
+      await create(page, spis.returned, 'Коробка', 'Стандартная');
+      await closeContainer(page, containerSpi(1));
+      await hash(page, '#documents');
+      await generate(page, 1);
+      await openContainer(page, containerSpi(1));
+      await button(page, 'Переоткрыть ёмкость');
+      await button(page.getByRole('dialog', { name: 'Переоткрыть ёмкость?' }), 'Переоткрыть ёмкость');
+      await see(page, 'Ёмкость переоткрыта');
+      await closeContainer(page, containerSpi(1));
+      await hash(page, '#documents');
+      await generate(page, 1);
+      await print(page, docRow(page, 1), 'Печать');
+      await generate(page, 0);
+      await print(page, docRow(page, 0), 'Печать');
+      await hash(page, '#dispatch');
+      await page.locator('.summary-fields dd.mono').first().waitFor();
+      const dep1 = (await page.locator('.summary-fields dd.mono').first().textContent()).trim();
+      await reconcile(page, '1');
+      await button(page, 'Подтвердить передачу');
+      await button(page.getByRole('dialog', { name: 'Подтвердить передачу' }), 'Передать водителю');
+      await see(page, 'Вывоз передан водителю');
+      await button(page, 'Начать новый вывоз');
+      await see(page, 'Физических мест пока нет');
+
+      await hash(page, '#processing');
+      await create(page, spis.redirect, 'Коробка', 'Стандартная');
+      await closeContainer(page, containerSpi(3));
+      await hash(page, '#documents');
+      await generate(page, 1);
+      await print(page, docRow(page, 1), 'Печать');
+      await generate(page, 0);
+      await print(page, docRow(page, 0), 'Печать');
+      await hash(page, '#dispatch');
+      await page.locator('.summary-fields dd.mono').first().waitFor();
+      const dep2 = (await page.locator('.summary-fields dd.mono').first().textContent()).trim();
+      assert(dep2.startsWith(dep1) && dep2 !== dep1);
+      await reconcile(page, '1');
+      await button(page, 'Подтвердить передачу');
+      await button(page.getByRole('dialog', { name: 'Подтвердить передачу' }), 'Передать водителю');
+      await see(page, 'Вывоз передан водителю');
+      await button(page, 'Начать новый вывоз');
+      await see(page, 'Физических мест пока нет');
+
+      await hash(page, '#processing');
+      await scan(page, spis.accepted);
+      await page.getByLabel('Пара направлений').selectOption({ label: '108979 / 108979' });
+      await newTare(page, 'Коробка', 'Стандартная');
+      await closeContainer(page, containerSpi(5));
+
+      await hash(page, '#archive');
+      await see(page, 'Показано: 2');
+      await page.getByLabel('Поиск', { exact: true }).fill(dep1);
+      await button(page, 'Найти');
+      await see(page, 'Показано: 1');
+      await see(page.locator('.archive-page tbody'), dep1);
+      assert.equal(await page.locator('.archive-page tbody').getByText(dep2, { exact: true }).count(), 0);
+      await page.getByLabel('Поиск', { exact: true }).fill('2026-11-30');
+      await button(page, 'Найти');
+      await see(page, 'Показано: 2');
+
+      await hash(page, '#documents/' + containerSpi(1));
+      await page.getByRole('img', { name: /страница 1/ }).waitFor();
+      await button(page, 'Закрыть предпросмотр');
+      await page.getByRole('table', { name: 'Комплект текущего вывоза' }).waitFor();
+      assert.equal(await page.getByRole('table', { name: 'История заменённых версий' }).count(), 0);
+      assert.equal(await page.getByText(/Готовность к передаче сброшена/).count(), 0);
+
+      await hash(page, '#archive/' + encodeURIComponent(dep1));
+      const archiveDocs = page.getByRole('table', { name: 'Архивные документы' });
+      await see(archiveDocs, 'Версия 1');
+      await see(archiveDocs, 'Заменён');
+      await see(archiveDocs, 'Версия 2');
+      await see(archiveDocs, 'При передаче');
+      await assertHealthy(errors);
+    });
+    await test(20, async () => {
+      const { page, errors } = await fresh();
+      // Missing index hint clears after fix + Cancel clears form error
+      await scan(page, 'IN261116900008');
+      await see(page, 'Уточните поля: индекс назначения.');
+      await button(page, 'Изменить реквизиты');
+      const edit = page.getByRole('dialog', { name: 'Изменить реквизиты' });
+      await edit.getByLabel('Индекс назначения').fill('101760');
+      await button(edit, 'Сохранить');
+      await see(page, 'Разрешено к отправке');
+      assert.equal(await page.getByText(/Уточните поля:/).count(), 0);
+
+      await button(page, 'Изменить реквизиты');
+      await edit.getByLabel('Индекс назначения').fill('12');
+      await button(edit, 'Сохранить');
+      await see(edit, 'Проверьте обязательные поля, целую массу и формат индекса.');
+      await button(edit, 'Отмена');
+      await button(page, 'Изменить реквизиты');
+      assert.equal(await edit.getByRole('alert').count(), 0);
+      await page.keyboard.press('Escape');
+      await edit.waitFor({ state: 'hidden' });
+
+      // Lowercase SPI direct manual registration open
+      await page.reload();
+      await page.getByRole('heading', { name: 'Обработка отправлений' }).waitFor();
+      const input = page.getByRole('textbox', { name: 'Штриховой идентификатор', exact: true });
+      await input.fill(spis.manual.toLowerCase());
+      await button(page, 'Зарегистрировать вручную');
+      const manual = page.getByRole('dialog', { name: 'Ручная регистрация' });
+      assert.equal(await manual.getByLabel('ШИ отправления').inputValue(), spis.manual);
+      await manual.getByLabel('Вид', { exact: true }).selectOption('letter');
+      await manual.getByLabel('Категория').selectOption('declared_value');
+      await manual.getByLabel('Масса, г').fill('24');
+      await manual.getByLabel('Индекс назначения').fill('101760');
+      await manual.getByLabel('Основание допуска', { exact: true }).selectOption('synthetic_demo_confirmation');
+      await manual.getByRole('checkbox', { name: 'Подтверждаю основание допуска' }).check();
+      await button(manual, 'Сохранить');
+      await see(page, 'Ручная регистрация · сведения сохранены');
+
+      // Focus refreshes operations table after second tab assigns
+      const tab2 = await context.newPage();
+      tab2.setDefaultTimeout(9000);
+      tab2.on('pageerror', error => errors.push(error.message));
+      try {
+        await tab2.goto(address);
+        await tab2.getByRole('heading', { name: 'Обработка отправлений' }).waitFor();
+        await create(tab2, spis.redirect, 'Коробка', 'Стандартная');
+      } finally {
+        await tab2.close();
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await see(page.locator('.history'), spis.redirect);
+
+      // Keyboard-only flow
+      await input.focus();
+      await input.fill(spis.returned);
+      await input.press('Enter');
+      await checkRoute(page, '101761', '108970');
+      await newTare(page, 'Коробка', 'Стандартная');
+      await page.waitForFunction(() => document.activeElement?.id === 'spi');
+      await assertHealthy(errors);
+    });
   } finally {
     await context?.close();
     console.log(JSON.stringify({ browser: name, version: browser.version(), viewport: '1365x900', results }));

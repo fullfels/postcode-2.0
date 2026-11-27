@@ -56,6 +56,7 @@ export interface Evaluation {
   route?: Route | undefined;
   previewId?: string | undefined;
   reason?: string | undefined;
+  missingFields?: string[] | undefined;
   rejections?: { spi: string; currentGrossG: number; expectedGrossG: number; maxGrossG: number }[];
   canCreate?: boolean;
 }
@@ -146,7 +147,7 @@ export interface PostalViewService extends DocumentOperations, DispatchOperation
   evaluate(shipment: Shipment, route?: Route): Promise<Evaluation>;
   saveManual(registration: ManualRegistration): Promise<Lookup>;
   assign(command: Assignment): Promise<AssignmentResult>;
-  getContainerCatalog(context?: Route): Promise<{ models: TareModel[]; routes: Route[]; contents: string[]; departure?: { id: string; revision: number } }>;
+  getContainerCatalog(context?: Route): Promise<{ models: TareModel[]; routes: Route[]; contents: string[]; departure?: { id: string; revision: number }; departureTransferred?: boolean }>;
   getManualCatalog(): Promise<import('../../contracts/types.ts').PostalCatalogs['manual']>;
   listContainers(): Promise<Container[]>;
   getContainer(spi: string): Promise<ContainerDetail | undefined>;

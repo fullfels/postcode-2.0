@@ -45,14 +45,28 @@ export interface PlanCatalog {
   indexSets: { singles: string[]; ranges: [string, string][] }[];
 }
 
+export type TareNumberRequirement = 'required' | 'optional' | 'unconfirmed';
+
 export interface TareCatalog {
   source: SourceVersion;
   demoContentsTypeByGroup: Record<MailGroup, ContentsType>;
   shipmentKinds: { kind: string; group: MailGroup }[];
+  tareNumberRequirement?: TareNumberRequirement;
+  sealRequirement?: TareNumberRequirement;
   models: Record<TareModel, Pick<ContainerView, 'containerType' | 'emptyTareG' | 'maxGrossG'> & {
     name: string;
     groups: MailGroup[];
+    requiresTareNumber?: boolean;
+    requiresSealNumber?: boolean;
   }>;
+}
+
+export function tareRequirements(tare: TareCatalog, tareModel: TareModel) {
+  const model = tare.models[tareModel];
+  return {
+    requiresTareNumber: model?.requiresTareNumber ?? tare.tareNumberRequirement === 'required',
+    requiresSealNumber: model?.requiresSealNumber ?? tare.sealRequirement === 'required',
+  };
 }
 
 export function findDomesticRoutes(plan: PlanCatalog, shipment: Shipment): DirectionPair[] {
