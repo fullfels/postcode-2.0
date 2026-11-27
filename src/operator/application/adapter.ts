@@ -361,16 +361,16 @@ export class SharedPostalAdapter implements U.PostalViewService {
     return errors[error.code];
   }
 
-  private async createPayload(command: Extract<U.ContainerCommand, { type: 'create' }>): Promise<S.CreateContainerCommand | undefined> {
+  private async createPayload(
+    command: Extract<U.ContainerCommand, { type: 'create' }>,
+    currentDeparture: { id: string; revision: number },
+  ): Promise<S.CreateContainerCommand | undefined> {
     const { draft, commandId } = command;
-    const [catalog, currentDeparture] = await Promise.all([
-      this.catalogs(),
-      draft.departure ? Promise.resolve(draft.departure) : this.read().then(state => state.departure),
-    ]);
+    const catalog = await this.catalogs();
     const pair = catalog.directions.find(item => same(item, draft.route));
     const model = catalog.tareModels.find(item => item.tareModel === draft.tareModelId);
     const contentsType = model?.contentsTypes.find(code => contents[code] === draft.contents);
-    if (!currentDeparture || !pair || !model || !contentsType) return;
+    if (!pair || !model || !contentsType) return;
     return {
       commandId,
       departureId: currentDeparture.id,
@@ -386,14 +386,16 @@ export class SharedPostalAdapter implements U.PostalViewService {
 
   async changeContainer(command: U.ContainerCommand): Promise<U.ContainerResult> {
     if (command.type === 'create') {
+      const currentDeparture = command.draft.departure ?? (await this.read()).departure;
+      if (!currentDeparture) return { status: 'invalid_fields' };
       const { departure: _departure, ...fields } = command.draft;
-      const intent = canonicalKey(['createContainer', {
+      const intent = canonicalKey(['createContainer', currentDeparture.id, {
         ...fields,
         tareNumber: fields.tareNumber ?? null,
         sealNumber: fields.sealNumber ?? null,
       }]);
       const pending = this.uncertain.get(intent) as S.CreateContainerCommand | undefined;
-      const payload = pending ?? await this.createPayload(command);
+      const payload = pending ?? await this.createPayload(command, currentDeparture);
       if (!payload) return { status: 'invalid_fields' };
       const result = await this.run('createContainer', payload, call => this.core.createContainer(call), intent);
       if (!result.ok) return { status: this.containerError(result.error) };

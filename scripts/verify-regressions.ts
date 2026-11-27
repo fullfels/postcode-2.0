@@ -417,6 +417,172 @@ results.push(await runCheck('3b. Fingerprint separates null vs NaN/Infinity and 
   }
 }));
 
+// 3c. Повтор createContainer после потери ответа: тот же вывоз vs смена вывоза (с draft.departure и без него)
+results.push(await runCheck('3c. createContainer retry scopes to target departureId (with and without draft.departure)', async () => {
+  // Case 1: same departure after revision bump -> replays original commandId/body without duplicates (with & without draft.departure)
+  {
+    const dbName = 'reg-create-same-dep-' + Date.now();
+    const db1 = await openPostalDatabase(dbName);
+    const db2 = await openPostalDatabase(dbName);
+    try {
+      const postal1 = createPostalWorkspace(registry, plan, tare, demo, db1, stubPdf).postal;
+      const postal2 = createPostalWorkspace(registry, plan, tare, demo, db2, stubPdf).postal;
+      const calls: { commandId: string; departureId: string; expectedDepartureRevision: number }[] = [];
+      let failOnce = false;
+      const flaky: PostalService = {
+        ...postal1,
+        async createContainer(command) {
+          calls.push({
+            commandId: command.commandId,
+            departureId: command.departureId,
+            expectedDepartureRevision: command.expectedDepartureRevision,
+          });
+          const res = await postal1.createContainer(command);
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('lost after IDB commit');
+          }
+          return res;
+        },
+      };
+      const adapter1 = new SharedPostalAdapter(flaky);
+      const cat = await adapter1.getContainerCatalog();
+      const route = primaryRoute(cat.routes);
+      const dep1 = cat.departure!;
+
+      // With explicit draft.departure
+      const baseDraft = { departure: dep1, route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'SAME-1' };
+      failOnce = true;
+      await assert.rejects(adapter1.changeContainer({ type: 'create', commandId: 'same-exp-1', draft: baseDraft }), /lost after IDB commit/);
+      const createdInDb = (await postal2.getWorkspaceState()).containers;
+      assert.equal(createdInDb.length, 1);
+      const c1Spi = createdInDb[0]!.spi;
+
+      // Bump departure revision in tab 2 via second container create
+      const revBeforeBump = (await postal2.getWorkspaceState()).departure!.revision;
+      unwrap(await postal2.createContainer({
+        commandId: cmd(), departureId: dep1.id, expectedDepartureRevision: revBeforeBump,
+        pair: { ...route, sourceRows: [4781] }, contentsType: 'registered', containerType: 'tray', tareModel: 'tray_standard',
+      }));
+      const refreshedDep1 = (await adapter1.getContainerCatalog()).departure!;
+      assert.equal(refreshedDep1.revision, revBeforeBump + 1);
+
+      const retriedExplicit = await adapter1.changeContainer({
+        type: 'create', commandId: 'same-exp-2', draft: { ...baseDraft, departure: refreshedDep1 },
+      });
+      assert.equal(retriedExplicit.status, 'ok');
+      assert.equal(retriedExplicit.detail.container.spi, c1Spi);
+      assert.deepEqual(calls[1], calls[0]);
+      assert.equal(calls[1]!.commandId, 'same-exp-1');
+      assert.equal(calls[1]!.expectedDepartureRevision, dep1.revision);
+      assert.equal((await postal2.getWorkspaceState()).containers.length, 2);
+
+      // Without draft.departure (implicit target departure from workspace state)
+      const implicitDraft = { route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'SAME-IMPLICIT' };
+      const revBeforeImplicit = (await postal2.getWorkspaceState()).departure!.revision;
+      failOnce = true;
+      await assert.rejects(adapter1.changeContainer({ type: 'create', commandId: 'same-imp-1', draft: implicitDraft }), /lost after IDB commit/);
+      const containersAfterImp = (await postal2.getWorkspaceState()).containers;
+      assert.equal(containersAfterImp.length, 3);
+      const c3Spi = containersAfterImp.find(c => c.tareNumber === 'SAME-IMPLICIT')!.spi;
+
+      // Bump departure revision again
+      unwrap(await postal2.createContainer({
+        commandId: cmd(), departureId: dep1.id, expectedDepartureRevision: (await postal2.getWorkspaceState()).departure!.revision,
+        pair: { ...route, sourceRows: [4781] }, contentsType: 'registered', containerType: 'tray', tareModel: 'tray_standard',
+      }));
+      const retriedImplicit = await adapter1.changeContainer({
+        type: 'create', commandId: 'same-imp-2', draft: implicitDraft,
+      });
+      assert.equal(retriedImplicit.status, 'ok');
+      assert.equal(retriedImplicit.detail.container.spi, c3Spi);
+      assert.deepEqual(calls.at(-1), calls.at(-2));
+      assert.equal(calls.at(-1)!.commandId, 'same-imp-1');
+      assert.equal(calls.at(-1)!.expectedDepartureRevision, revBeforeImplicit);
+      assert.equal((await postal2.getWorkspaceState()).containers.length, 4);
+    } finally {
+      db1.close();
+      db2.close();
+    }
+  }
+
+  // Case 2: lost response in dep1 -> tab 2 fills, closes, transfers dep1 and starts dep2 -> tab 1 submits identical details for dep2
+  for (const omitDeparture of [false, true]) {
+    const dbName = `reg-create-new-dep-${omitDeparture ? 'implicit' : 'explicit'}-${Date.now()}`;
+    const db1 = await openPostalDatabase(dbName);
+    const db2 = await openPostalDatabase(dbName);
+    try {
+      const postal1 = createPostalWorkspace(registry, plan, tare, demo, db1, stubPdf).postal;
+      const postal2 = createPostalWorkspace(registry, plan, tare, demo, db2, stubPdf).postal;
+      const calls: { commandId: string; departureId: string; expectedDepartureRevision: number }[] = [];
+      let failOnce = false;
+      const flaky: PostalService = {
+        ...postal1,
+        async createContainer(command) {
+          calls.push({
+            commandId: command.commandId,
+            departureId: command.departureId,
+            expectedDepartureRevision: command.expectedDepartureRevision,
+          });
+          const res = await postal1.createContainer(command);
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('lost after IDB commit');
+          }
+          return res;
+        },
+      };
+      const adapter1 = new SharedPostalAdapter(flaky);
+      const cat1 = await adapter1.getContainerCatalog();
+      const route = primaryRoute(cat1.routes);
+      const dep1 = cat1.departure!;
+
+      // Step 1: tab 1 writes container to IDB in dep1, loses response (adapter retains uncertain command)
+      const sharedFields = { route, contents: 'Заказные', tareModelId: 'box_standard', tareNumber: 'SAME-TARE', sealNumber: 'SAME-SEAL' };
+      failOnce = true;
+      await assert.rejects(adapter1.changeContainer({
+        type: 'create', commandId: 'c-dep1-lost',
+        draft: omitDeparture ? sharedFields : { ...sharedFields, departure: dep1 },
+      }), /lost after IDB commit/);
+
+      // Step 2: tab 2 fills and closes that container, transfers dep1, and starts dep2
+      const dep1State = await postal2.getWorkspaceState();
+      assert.equal(dep1State.containers.length, 1);
+      const oldContainer = dep1State.containers[0]!;
+      const item = await found(postal2, demoSpi.returned);
+      const ev = await postal2.evaluate({ shipment: item });
+      assert(ev.routing.kind === 'single');
+      const assigned = unwrap(await postal2.assign({
+        commandId: cmd(), shipment: item, previewId: ev.previewId, pair: ev.routing.pair,
+        target: { kind: 'existing', containerSpi: oldContainer.spi, expectedRevision: oldContainer.revision },
+      })).container;
+      await closeAndTransfer(postal2, assigned);
+      const dep2 = unwrap(await postal2.startDeparture({ commandId: cmd() })).departure!;
+      assert.notEqual(dep2.id, dep1.id);
+      assert.equal((await postal2.getWorkspaceState()).containers.length, 0);
+
+      // Step 3: tab 1 creates a container with the SAME details in dep2 (with or without draft.departure)
+      const cat2 = await adapter1.getContainerCatalog();
+      const createdInDep2 = await adapter1.changeContainer({
+        type: 'create', commandId: 'c-dep2-new',
+        draft: omitDeparture ? sharedFields : { ...sharedFields, departure: cat2.departure! },
+      });
+      assert.equal(createdInDep2.status, 'ok');
+      const dep2Containers = (await postal2.getWorkspaceState()).containers;
+      assert.equal(dep2Containers.length, 1, 'New departure must contain 1 newly created container');
+      const newContainer = dep2Containers[0]!;
+      assert.notEqual(newContainer.spi, oldContainer.spi);
+      assert.equal(createdInDep2.detail.container.spi, newContainer.spi);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1]!.commandId, 'c-dep2-new');
+      assert.equal(calls[1]!.departureId, dep2.id);
+    } finally {
+      db1.close();
+      db2.close();
+    }
+  }
+}));
+
 // 4. Архив (точный поиск по полному ID среди двух вывозов одного дня) и прямой архивный ярлык
 results.push(await runCheck('4. Archive exact departureId search across 2 same-day departures & direct archived label link', async () => {
   const db = await openPostalDatabase('reg-archive-' + Date.now());
