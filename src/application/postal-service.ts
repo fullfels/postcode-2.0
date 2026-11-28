@@ -93,6 +93,9 @@ export function createPostalService(
     if (entry.kind === 'source_conflict' && entry.allowedAction === 'retry_lookup') {
       return { eligibility: blocked('source_permission_conflict', entry.fields, asOfDate) };
     }
+    if (entry.kind === 'unsupported_record') {
+      return { eligibility: blocked('missing_required_fields', ['sourcePermission'], asOfDate) };
+    }
     const base = entry.kind === 'found' || entry.kind === 'source_conflict'
       ? entry.shipment
       : entry.kind === 'not_found' ? manual?.shipment : undefined;

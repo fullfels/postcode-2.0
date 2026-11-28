@@ -7,9 +7,9 @@ export const categories = { simple: 'Простое', registered: 'Заказн�
 export const tares = { box: 'Коробка', tray: 'Ящик', bag: 'Мешок', kps5: 'Контейнер КПС-5' };
 export const models = { box_standard: 'Стандартная', tray_standard: 'Стандартный', bag_standard_10kg: 'Стандартный, 10 кг', bag_standard_32kg: 'Стандартный, 32 кг', kps5_large: 'КПС-5' };
 export const contents = { registered: 'Заказные', ordinary: 'Обыкновенные', declared_value: 'С объявленной ценностью', ems: 'EMS' };
-const ranks = { none: 'Без разряда', government: 'Правительственное', military: 'Воинское', service: 'Служебное', judicial: 'Судебное' };
-const transport = { ground: 'Наземный', air: 'Воздушный', combined: 'Комбинированный' };
-const groups = { PC: 'ПК', PO: 'ПО', EMS: 'EMS' };
+export const ranks = { none: 'Без разряда', government: 'Правительственное', military: 'Воинское', service: 'Служебное', judicial: 'Судебное' };
+export const transport = { ground: 'Наземный', air: 'Воздушный', combined: 'Комбинированный' };
+export const groups = { PC: 'ПК', PO: 'ПО', EMS: 'EMS' };
 
 export function shipment(item: Shared.Shipment): UI.Shipment {
   return {

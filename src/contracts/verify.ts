@@ -49,6 +49,10 @@ function describeLookupKind(result: LookupResult): LookupResult['kind'] {
     case 'already_assigned':
       assertEqual(result.containerSpi, '2611301140000001', 'already_assigned.containerSpi');
       return result.kind;
+    case 'unsupported_record':
+      assertEqual(result.allowedAction, 'none', 'unsupported_record.allowedAction');
+      assertEqual(result.issues.length > 0, true, 'unsupported_record.issues');
+      return result.kind;
     default:
       return assertNever(result);
   }

@@ -1131,6 +1131,70 @@ results.push(await runCheck('11. Stored departure uses its original plan, tare a
   }
 }));
 
+results.push(await runCheck('12. Full 11,422-row registry lookup census, unsupported rows, incomplete rows and outage retry', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const adapter = new SharedPostalAdapter(postal);
+
+    let ready = 0;
+    let incomplete = 0;
+    let unsupported = 0;
+    let unavailable = 0;
+    let notFound = 0;
+    for (const row of registry.records) {
+      const res = await postal.lookup(row.spi);
+      if (res.kind === 'found') {
+        if (res.issues.length === 0) ready++;
+        else incomplete++;
+      } else if (res.kind === 'unsupported_record') {
+        unsupported++;
+      } else if (res.kind === 'source_unavailable') {
+        unavailable++;
+      } else if (res.kind === 'not_found') {
+        notFound++;
+      } else {
+        assert.fail(`Unexpected kind ${res.kind} for ${row.spi}`);
+      }
+    }
+    assert.deepEqual({ total: registry.records.length, ready, incomplete, unsupported, unavailable, notFound }, {
+      total: 11422, ready: 3, incomplete: 8599, unsupported: 2820, unavailable: 0, notFound: 0,
+    });
+
+    for (const [spi, expectedText] of [
+      ['IN261116008985', 'ЕКОМ Маркетплейс'],
+      ['IN261116000208', 'не определена группа видов'],
+      ['IN261116000007', 'Почтовая карточка'],
+      ['IN261116011170', 'некорректная масса (0 г)'],
+    ] as const) {
+      const first = await adapter.lookup(spi);
+      const second = await adapter.lookup(spi);
+      assert.equal(first.status, 'unsupported_record');
+      assert.equal(second.status, 'unsupported_record');
+      assert(first.reason.includes(expectedText), first.reason);
+      assert(first.issues.length > 0 && first.fields.length > 0);
+    }
+
+    for (const [spi, expectedField] of [
+      ['IN261116000002', 'индекс назначения'],
+      ['IN261116001730', 'масса'],
+    ] as const) {
+      const looked = await adapter.lookup(spi);
+      assert.equal(looked.status, 'found');
+      assert(looked.shipment.missingFields?.includes(expectedField));
+      const evaluated = await adapter.evaluate(looked.shipment);
+      assert.equal(evaluated.status, 'blocked');
+      assert(evaluated.missingFields?.includes(expectedField));
+    }
+
+    assert.equal((await adapter.lookup(demoSpi.unavailableOnce)).status, 'source_unavailable');
+    assert.equal((await adapter.lookup(demoSpi.unavailableOnce)).status, 'found');
+    assert.equal((await adapter.lookup(demoSpi.missing)).status, 'not_found');
+  } finally {
+    db.close();
+  }
+}));
+
 if (!results.every(Boolean)) {
   process.exitCode = 1;
 } else {

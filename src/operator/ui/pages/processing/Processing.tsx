@@ -172,7 +172,13 @@ export function Processing({ service, active = true }: { service: PostalViewServ
           return;
         }
         if (result.status !== 'found') {
-          setError(result.status === 'already_assigned' ? 'Отправление уже вложено.' : reasons[result.status]);
+          setError(
+            result.status === 'already_assigned'
+              ? 'Отправление уже вложено.'
+              : result.status === 'unsupported_record'
+                ? result.reason
+                : reasons[result.status],
+          );
           return;
         }
         setLookup(result);
@@ -227,7 +233,21 @@ export function Processing({ service, active = true }: { service: PostalViewServ
         <button type="button" className="camera-button" aria-label="Сканировать камерой" title="Сканировать камерой" disabled={busy}
           onClick={() => { setError(''); setDrawer('camera'); }}><Camera size={20} aria-hidden="true" /></button>
       </div>
-      <small role="status">{lookup?.status === 'found' ? (shipment?.source === 'manual' ? 'Ручная регистрация · сведения сохранены' : 'Источник: тестовая база · сведения получены') : 'Готово к сканированию · Enter — найти отправление'}</small>
+      <small role="status">{lookup?.status === 'found'
+        ? (shipment?.source === 'manual'
+          ? 'Ручная регистрация · сведения сохранены'
+          : shipment?.missingFields?.length
+            ? 'Источник: тестовая база · требуются уточнения реквизитов'
+            : 'Источник: тестовая база · сведения получены')
+        : lookup?.status === 'unsupported_record'
+          ? 'Источник: тестовая база · запись с неполными или неподдерживаемыми реквизитами'
+          : lookup?.status === 'source_unavailable'
+            ? 'Источник временно недоступен · повторите поиск'
+            : lookup?.status === 'not_found'
+              ? 'Отправление отсутствует в базе · доступна ручная регистрация'
+              : lookup?.status === 'invalid_format'
+                ? 'Неверный формат ШИ'
+                : 'Готово к сканированию · Enter — найти отправление'}</small>
     </form>
 
     {error && !drawer && <div className="notice error" role="alert"><AlertCircle />{error}</div>}
@@ -240,7 +260,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
             {Object.entries({
               'Источник': shipment.source === 'manual' ? 'Ручная регистрация' : 'Тестовая база', 'Происхождение': origin[shipment.origin],
               'Вид': shipment.kind, 'Категория': shipment.category, 'Разряд': shipment.rankLabel ?? 'Без разряда', 'Классификация': shipment.classificationLabel ?? 'Внутреннее',
-              'Способ пересылки': shipment.transportLabel ?? 'Наземный', 'Масса': formatMass(shipment.weightG), 'Индекс назначения': shipment.postalIndex,
+              'Способ пересылки': shipment.transportLabel ?? 'Наземный', 'Масса': formatMass(shipment.weightG), 'Индекс назначения': shipment.postalIndex || 'Не указан',
             }).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}
           </dl>
           {shipment.synthetic && <small>Карточка содержит синтетические демореквизиты.</small>}
@@ -297,7 +317,21 @@ export function Processing({ service, active = true }: { service: PostalViewServ
     <section className="empty">
       <h2>Текущее отправление</h2>
       {placed ? <div className="notice success" role="status"><CheckCircle2 /><span>Отправление <b className="mono">{placed.shipment.spi}</b> вложено в ёмкость <b className="mono">{placed.container.spi}</b>. <a className="context-link" href={'#containers/' + placed.container.spi}>Просмотреть состав ёмкости</a></span></div> :
-        lookup && lookup.status !== 'found' ? <div className="notice error" role="alert"><AlertCircle />
+        lookup && lookup.status !== 'found' ? lookup.status === 'unsupported_record' ? <div className="stack">
+          <div className="notice error" role="alert"><AlertCircle /><div>
+            <strong>Запись найдена в базе, но непригодна к обработке</strong>
+            <p>{lookup.reason}</p>
+          </div></div>
+          {lookup.record && <dl className="fields">
+            <div><dt>Строка базы</dt><dd>{lookup.record.sourceRow}</dd></div>
+            <div><dt>Происхождение</dt><dd>{origin[lookup.record.origin]}</dd></div>
+            <div><dt>Вид</dt><dd>{lookup.record.kindLabel}</dd></div>
+            <div><dt>Группа видов</dt><dd>{lookup.record.group ?? 'Не определена'}</dd></div>
+            <div><dt>Категория</dt><dd>{lookup.record.categoryLabel}</dd></div>
+            <div><dt>Способ пересылки</dt><dd>{lookup.record.transportLabel}</dd></div>
+            <div><dt>Масса</dt><dd>{formatMass(lookup.record.weightG)}</dd></div>
+          </dl>}
+        </div> : <div className="notice error" role="alert"><AlertCircle />
           {lookup.status === 'already_assigned' ? <span>Отправление уже вложено в ёмкость <b className="mono">{lookup.containerSpi}</b>. <a className="context-link" href={'#containers/' + lookup.containerSpi}>Открыть ёмкость</a></span> : reasons[lookup.status]}</div> :
           <div className="empty-message"><ScanBarcode /><h3>{busy ? 'Поиск отправления' : 'Ожидание сканирования'}</h3>
             <p>Текущее отправление отсутствует. Отсканируйте ШИ для начала обработки.</p></div>}

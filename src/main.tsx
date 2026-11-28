@@ -206,6 +206,7 @@ function App() {
             onSave={input => void saveManual(input)} />
         </>}
         {result?.kind === 'source_unavailable' && <p>Источник временно недоступен. Повторите поиск.</p>}
+        {result?.kind === 'unsupported_record' && <p>Запись найдена в тестовой базе (строка {result.sourceRow}), но содержит неполные или неподдерживаемые реквизиты ({result.issues.map(issue => issue.messageCode).join(', ')}).</p>}
         {result?.kind === 'source_conflict' && result.allowedAction === 'retry_lookup' && <p>Конфликт разрешения источника. Вложение заблокировано до повторной сверки с источником.</p>}
         {result?.kind === 'already_assigned' && <p>Отправление уже вложено в ёмкость {result.containerSpi}.</p>}
         {review && preview && <>

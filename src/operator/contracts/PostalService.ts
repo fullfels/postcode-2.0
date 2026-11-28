@@ -47,7 +47,23 @@ export interface Container {
 export type Lookup =
   | { status: 'found'; shipment: Shipment }
   | { status: 'already_assigned'; containerSpi: string }
-  | { status: 'invalid_format' | 'not_found' | 'source_conflict' | 'source_unavailable'; spi: string };
+  | { status: 'invalid_format' | 'not_found' | 'source_conflict' | 'source_unavailable'; spi: string }
+  | {
+      status: 'unsupported_record';
+      spi: string;
+      reason: string;
+      issues: string[];
+      fields: string[];
+      record?: {
+        sourceRow: number;
+        origin: 'return' | 'forwarding' | 'accepted';
+        kindLabel: string;
+        group: string | null;
+        categoryLabel: string;
+        transportLabel: string;
+        weightG: number;
+      };
+    };
 
 export interface Evaluation {
   status: 'allowed' | 'blocked' | 'no_route';

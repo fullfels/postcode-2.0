@@ -4,7 +4,7 @@ import type * as S from '../../contracts/types.ts';
 import type * as U from '../contracts/PostalService.ts';
 import type { DocumentResult, DocumentVersion, PrintAttempt } from '../contracts/Documents.ts';
 import type { ArchiveDetail, ArchiveQuery, ArchiveResults, Departure, DepartureResult } from '../contracts/Dispatch.ts';
-import { attempt, container, contents, documents, models, shipment, snapshot, tares } from './projections.ts';
+import { attempt, categories, container, contents, documents, groups, models, shipment, snapshot, tares, transport } from './projections.ts';
 
 function canonical(value: unknown): string | undefined {
   if (value !== null && typeof value === 'object' && 'toJSON' in value && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
@@ -58,10 +58,56 @@ const eligibilityReasons = {
   missing_required_fields: 'Заполните недостающие реквизиты и повторите сверку.',
   field_conflict: 'Выберите согласованное значение поля и повторите сверку.',
 } satisfies Record<Extract<S.EligibilityResult, { kind: 'blocked' }>['reasonCode'], string>;
-const fieldLabels: Partial<Record<S.ShipmentField, string>> = {
+const fieldLabels: Partial<Record<S.UnsupportedRecordField, string>> = {
+  kind: 'вид отправления', group: 'группа видов', category: 'категория', transport: 'способ пересылки',
   destination: 'индекс назначения', sourcePermission: 'разрешение источника', classification: 'классификация',
   rank: 'разряд', storage: 'срок хранения', weightG: 'масса',
 };
+const extraCategories: Record<string, string> = {
+  ...categories,
+  combined_declared_value: 'Комбинированное с объявленной ценностью',
+  combined_ordinary: 'Комбинированное обыкновенное',
+  combined_required_payment: 'Комбинированное с объявленной ценностью и обязательным платежом',
+  required_payment: 'С обязательным платежом',
+  declared_required_payment: 'С объявленной ценностью и обязательным платежом',
+  undefined: 'Не определена',
+};
+const extraTransports: Record<string, string> = {
+  ...transport,
+  express: 'Системой ускоренной почты',
+  electronic: 'Электронный',
+  standard: 'Стандарт',
+};
+
+function describeUnsupportedIssue(
+  issue: S.UnsupportedRecordIssue,
+  record: Extract<S.LookupResult, { kind: 'unsupported_record' }>,
+): string {
+  switch (issue.messageCode) {
+    case 'unsupported_kind':
+      return `неподдерживаемый вид отправления «${record.kindLabel || String(issue.actualValue ?? '')}»`;
+    case 'missing_mail_group':
+      return 'не определена группа видов (ПК/ПО/EMS)';
+    case 'unsupported_category':
+      return `неподдерживаемая категория «${extraCategories[record.category] ?? record.category}»`;
+    case 'unsupported_transport':
+      return `неподдерживаемый способ пересылки «${extraTransports[record.transport] ?? record.transport}»`;
+    case 'invalid_weight':
+      return `некорректная масса (${record.weightG} г)`;
+    case 'missing_source_permission':
+      return 'отсутствует разрешение источника';
+    case 'missing_classification':
+      return 'отсутствует классификация';
+    case 'missing_rank':
+      return 'отсутствует разряд';
+    case 'missing_destination':
+      return 'отсутствует индекс назначения';
+    case 'missing_storage':
+      return 'отсутствуют сведения о сроке хранения';
+    default:
+      return fieldLabels[issue.field] ?? issue.field;
+  }
+}
 
 function candidate(item: S.ContainerView, result: S.EvaluateResult, state: S.WorkspaceState): U.ContainerCandidate {
   const accepted = result.capacityOptions.some(option => option.kind === 'existing' &&
@@ -79,6 +125,7 @@ const done = <T>(value: T): { status: 'ok'; value: T } => ({ status: 'ok', value
 export class SharedPostalAdapter implements U.PostalViewService {
   private readonly core: SharedService;
   private readonly shipments = new Map<string, S.Shipment>();
+  private readonly lookupIssues = new Map<string, S.ShipmentIssue[]>();
   private readonly options = new Map<string, { corePreviewId: string; shipment: S.Shipment; pair: S.DirectionPair; newTares: NewTare[] }>();
   private latest?: { route: U.Route; tares: NewTare[]; group: string };
   private readonly uncertain = new Map<string, { commandId: string }>();
@@ -129,11 +176,33 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const result = await this.core.lookup(raw);
     if (result.kind === 'found') {
       this.shipments.set(result.shipment.spi, result.shipment);
+      this.lookupIssues.set(result.shipment.spi, result.issues);
       return { status: 'found', shipment: { ...shipment(result.shipment),
         missingFields: result.issues.map(issue => fieldLabels[issue.field] ?? issue.field) } };
     }
+    if (result.kind === 'unsupported_record') {
+      const issues = result.issues.map(issue => describeUnsupportedIssue(issue, result));
+      const fields = [...new Set(result.issues.map(issue => fieldLabels[issue.field] ?? issue.field))];
+      return {
+        status: 'unsupported_record',
+        spi: result.spi,
+        reason: `Запись найдена в тестовой базе (строка ${result.sourceRow}), но непригодна к обработке: ${issues.join('; ')}.`,
+        issues,
+        fields,
+        record: {
+          sourceRow: result.sourceRow,
+          origin: result.origin === 'redirect' ? 'forwarding' : result.origin,
+          kindLabel: result.kindLabel,
+          group: result.group ? groups[result.group] : null,
+          categoryLabel: extraCategories[result.category] ?? result.category,
+          transportLabel: extraTransports[result.transport] ?? result.transport,
+          weightG: result.weightG,
+        },
+      };
+    }
     if (result.kind === 'source_conflict' && result.allowedAction === 'resolve_conflict') {
       this.shipments.set(result.spi, result.shipment);
+      this.lookupIssues.delete(result.spi);
       const conflictOptions = result.conflicts.flatMap(field => field.field === 'destination' ? field.options.flatMap(option =>
         option.value.postalIndex ? [{ postalIndex: option.value.postalIndex, sourceLabel: option.sourceLabel }] : []) : []);
       return { status: 'found', shipment: { ...shipment(result.shipment), conflictOptions } };
@@ -151,12 +220,22 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const pair = selected ? pairs.find(item => same(item, selected)) : pairs.length === 1 ? pairs[0] : undefined;
     const result = pair && pairs.length > 1 ? await this.core.evaluate({ shipment: record, selectedPair: pair }) : first;
     const status = result.eligibility.kind === 'blocked' ? 'blocked' : pairs.length ? 'allowed' : 'no_route';
-    const reason = result.eligibility.kind === 'blocked' ? eligibilityReasons[result.eligibility.reasonCode] :
-      result.eligibility.reasonCode === 'storage_expired' ? 'Срок хранения истёк. Выберите направление.' : undefined;
-    const missingFields = result.eligibility.kind === 'blocked' &&
-      (result.eligibility.reasonCode === 'missing_required_fields' || result.eligibility.reasonCode === 'field_conflict')
-      ? (result.eligibility.blockingFields ?? []).map(field => fieldLabels[field] ?? field)
+    const lookupFields = (this.lookupIssues.get(draft.spi) ?? [])
+      .filter(item => !(item.field === 'destination' && /^[0-9]{6}$/.test(record.destination.postalIndex ?? '')))
+      .map(item => item.field);
+    const blockingFields = result.eligibility.kind === 'blocked'
+      ? result.eligibility.reasonCode === 'source_permission_denied' || result.eligibility.reasonCode === 'missing_required_fields'
+        ? [...new Set([...(result.eligibility.blockingFields ?? []), ...lookupFields])]
+        : result.eligibility.reasonCode === 'field_conflict'
+          ? (result.eligibility.blockingFields ?? [])
+          : []
       : [];
+    const missingFields = blockingFields.map(field => fieldLabels[field] ?? field);
+    const reason = result.eligibility.kind === 'blocked'
+      ? result.eligibility.reasonCode === 'source_permission_denied' && missingFields.length > 1
+        ? `Запись найдена с неполными или некорректными реквизитами (${missingFields.join(', ')}). ${eligibilityReasons.source_permission_denied}`
+        : eligibilityReasons[result.eligibility.reasonCode]
+      : result.eligibility.reasonCode === 'storage_expired' ? 'Срок хранения истёк. Выберите направление.' : undefined;
     if (!pair || status !== 'allowed') return { status, routes: pairs, candidates: [], reason, missingFields };
     const newTares = result.capacityOptions.filter((option): option is NewTare => option.kind === 'new_tare');
     const state = await this.read();

@@ -1,4 +1,6 @@
-import type { FieldConflict, LookupResult, Shipment, ShipmentIssue } from '../contracts/types.ts';
+import type {
+  FieldConflict, LookupResult, Shipment, ShipmentIssue, UnsupportedRecordIssue,
+} from '../contracts/types.ts';
 import type { RegistryCatalog, RegistryRecord } from '../domain/catalog.ts';
 
 type Scenario = {
@@ -44,7 +46,7 @@ const destinationConflict = {
   ],
 } satisfies FieldConflict;
 
-type SourceLookup = Extract<LookupResult, { kind: 'found' | 'not_found' | 'source_conflict' | 'source_unavailable' }>;
+type SourceLookup = Extract<LookupResult, { kind: 'found' | 'not_found' | 'source_conflict' | 'source_unavailable' | 'unsupported_record' }>;
 
 function materialize(record: RegistryRecord, demo: DemoCatalog): Shipment | undefined {
   if (!isShipmentKind(record.kind) || !record.group || !isCategory(record.category) || !isTransport(record.transport)) return;
@@ -57,7 +59,53 @@ function materialize(record: RegistryRecord, demo: DemoCatalog): Shipment | unde
   };
 }
 
-const issue = (field: ShipmentIssue['field'], messageCode: string): ShipmentIssue => ({ field, kind: 'missing', messageCode });
+type BasicShipmentIssue = Extract<ShipmentIssue, { kind: 'missing' | 'invalid' }>;
+
+const issue = (field: BasicShipmentIssue['field'], messageCode: string): BasicShipmentIssue => ({
+  field, kind: 'missing', messageCode,
+});
+
+function registrationIssues(origin: RegistryRecord['origin'], weightG: number): BasicShipmentIssue[] {
+  const issues: BasicShipmentIssue[] = [
+    issue('sourcePermission', 'missing_source_permission'), issue('classification', 'missing_classification'),
+    issue('rank', 'missing_rank'), issue('destination', 'missing_destination'),
+  ];
+  if (origin === 'accepted') issues.push(issue('storage', 'missing_storage'));
+  if (weightG <= 0) issues.push({ field: 'weightG', kind: 'invalid', messageCode: 'invalid_weight' });
+  return issues;
+}
+
+function unsupportedRecord(record: RegistryRecord): Extract<SourceLookup, { kind: 'unsupported_record' }> {
+  const issues: UnsupportedRecordIssue[] = [];
+  if (!isShipmentKind(record.kind)) {
+    issues.push({ field: 'kind', kind: 'unsupported', messageCode: 'unsupported_kind', actualValue: record.kindLabel || record.kind });
+  }
+  if (!record.group) {
+    issues.push({ field: 'group', kind: 'missing', messageCode: 'missing_mail_group', actualValue: null });
+  }
+  if (!isCategory(record.category)) {
+    issues.push({ field: 'category', kind: 'unsupported', messageCode: 'unsupported_category', actualValue: record.category });
+  }
+  if (!isTransport(record.transport)) {
+    issues.push({ field: 'transport', kind: 'unsupported', messageCode: 'unsupported_transport', actualValue: record.transport });
+  }
+  for (const item of registrationIssues(record.origin, record.weightG)) {
+    issues.push(item.kind === 'invalid' ? { ...item, actualValue: record.weightG } : item);
+  }
+  return {
+    kind: 'unsupported_record',
+    spi: record.spi,
+    sourceRow: record.sourceRow,
+    origin: record.origin,
+    kindLabel: record.kindLabel,
+    group: record.group,
+    category: record.category,
+    transport: record.transport,
+    weightG: record.weightG,
+    issues,
+    allowedAction: 'none',
+  };
+}
 
 export interface RegistrySource {
   records: Map<string, RegistryRecord>;
@@ -138,16 +186,10 @@ function sourceWithDemo(
     const record = records.get(spi);
     if (!record) return { kind: 'not_found', spi, allowedAction: 'manual_entry' };
     const shipment = materialize(record, demo);
-    if (!shipment) return { kind: 'source_unavailable', spi, allowedAction: 'retry_lookup' };
+    if (!shipment) return unsupportedRecord(record);
 
     shipment.sourceRevision = registryVersion + ':row-' + record.sourceRow;
-    const issues = [
-      issue('sourcePermission', 'missing_source_permission'), issue('classification', 'missing_classification'),
-      issue('rank', 'missing_rank'), issue('destination', 'missing_destination'),
-    ];
-    if (shipment.origin === 'accepted') issues.push(issue('storage', 'missing_storage'));
-    if (shipment.weightG <= 0) issues.push({ field: 'weightG', kind: 'invalid', messageCode: 'invalid_weight' });
-    return { kind: 'found', shipment, issues };
+    return { kind: 'found', shipment, issues: registrationIssues(record.origin, shipment.weightG) };
   }
 
   return {

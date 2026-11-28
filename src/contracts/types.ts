@@ -149,6 +149,15 @@ export type FieldConflict = {
   };
 }[keyof EditableFieldValueMap];
 
+export type UnsupportedRecordField = ShipmentField | 'kind' | 'group' | 'category' | 'transport';
+
+export interface UnsupportedRecordIssue {
+  field: UnsupportedRecordField;
+  kind: 'missing' | 'invalid' | 'unsupported';
+  messageCode: string;
+  actualValue?: string | number | null;
+}
+
 /** Замечание к карточке отправления при поиске. */
 export type ShipmentIssue =
   | {
@@ -163,12 +172,25 @@ export type ShipmentIssue =
       options: FieldConflictOption[];
     };
 
-/** Допустимые исходы lookup (6 вариантов из §4). */
+/** Допустимые исходы lookup (базовые 6 вариантов из §4 и неподдерживаемая запись реестра). */
 export type LookupResult =
   | {
       kind: 'found';
       shipment: Shipment;
       issues: ShipmentIssue[];
+    }
+  | {
+      kind: 'unsupported_record';
+      spi: string;
+      sourceRow: number;
+      origin: Origin;
+      kindLabel: string;
+      group: MailGroup | null;
+      category: string;
+      transport: string;
+      weightG: number;
+      issues: UnsupportedRecordIssue[];
+      allowedAction: 'none';
     }
   | {
       kind: 'invalid_format';
