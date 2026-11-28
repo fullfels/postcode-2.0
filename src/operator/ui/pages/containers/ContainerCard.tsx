@@ -30,9 +30,12 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
   const [refresh, setRefresh] = useState(0);
   const lock = useRef(false);
   const hasDetail = useRef(Boolean(initialDetail));
+  const formOpen = Boolean(panel);
   hasDetail.current = Boolean(detail);
 
   useEffect(() => {
+    // Keep the displayed revision and the confirmation together while the form is open.
+    if (formOpen) return;
     let active = true;
     void service.getArchiveForContainer(spi).then(id => { if (active) setArchiveId(id); }, () => {});
     if (initialDetail && focusRevision === 0 && refresh === 0) return () => { active = false; };
@@ -42,7 +45,7 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
       if (active && !hasDetail.current) { setDetail(null); setError('Не удалось загрузить ёмкость.'); }
     });
     return () => { active = false; };
-  }, [service, spi, focusRevision, refresh, initialDetail]);
+  }, [service, spi, focusRevision, refresh, initialDetail, formOpen]);
 
   if (!detail) return <div className="containers-page"><a className="back-link" href="#containers">‹ Все ёмкости</a>
     <p role={detail === null ? 'alert' : 'status'}>{error || (detail === null ? 'Ёмкость не найдена.' : 'Загрузка ёмкости…')}</p>

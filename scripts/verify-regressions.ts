@@ -29,6 +29,16 @@ function unwrap<T>(result: CommandResult<T>): T {
   return result.data;
 }
 
+function loseFirstResponse<C extends { commandId: string }, T>(invoke: (input: C) => Promise<CommandResult<T>>) {
+  const ids: string[] = [];
+  return { ids, call: async (input: C) => {
+    ids.push(input.commandId);
+    const result = await invoke(input);
+    if (ids.length === 1 && result.ok) throw new Error('lost committed response');
+    return result;
+  } };
+}
+
 async function found(service: PostalService, spi: string): Promise<Shipment> {
   const res = await service.lookup(spi);
   assert.equal(res.kind, 'found');
@@ -875,6 +885,167 @@ results.push(await runCheck('7. Processing missingFields cleared after index fix
   assert(!emptyUpd.ok && emptyUpd.error.code === 'validation_error');
   const contents = await mock.getContainerContents({ containerSpi: updated.container.spi });
   assert.equal(contents?.container.spi, updated.container.spi);
+}));
+
+results.push(await runCheck('8. Container commands at new revisions never replay an undone mutation', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const update = loseFirstResponse(postal.updateContainerDetails);
+    const reopen = loseFirstResponse(postal.reopenContainer);
+    const remove = loseFirstResponse(postal.remove);
+    const move = loseFirstResponse(postal.move);
+    const adapter = new SharedPostalAdapter({ ...postal, updateContainerDetails: update.call,
+      reopenContainer: reopen.call, remove: remove.call, move: move.call });
+    const route = primaryRoute((await adapter.getContainerCatalog()).routes);
+    async function createBox() {
+      const result = await adapter.changeContainer({ type: 'create', commandId: cmd(),
+        draft: { route, contents: 'Заказные', tareModelId: 'box_standard' } });
+      assert.equal(result.status, 'ok');
+      return result.detail.container.spi;
+    }
+    const source = await createBox();
+    const target = await createBox();
+    const spi = demoSpi.returned;
+    const revision = async (box: string) => (await adapter.getContainer(box))!.container.revision;
+    async function assign() {
+      const item = await adapter.lookup(spi);
+      assert.equal(item.status, 'found');
+      const preview = await adapter.evaluate(item.shipment);
+      const result = await adapter.assign({ commandId: cmd(), previewId: preview.previewId!, containerSpi: source, revision: await revision(source) });
+      assert.equal(result.status, 'assigned');
+    }
+    await assign();
+
+    const edit = async () => adapter.changeContainer({ type: 'update', spi: source, revision: await revision(source),
+      commandId: cmd(), sealNumber: 'S-2' });
+    await assert.rejects(edit(), /lost committed response/);
+    unwrap(await postal.updateContainerDetails({ commandId: cmd(), containerSpi: source, expectedRevision: await revision(source),
+      changes: { sealNumber: 'S-1' } }));
+    assert.equal((await edit()).status, 'ok');
+    assert.equal((await adapter.getContainer(source))?.container.sealNumber, 'S-2');
+    assert.notEqual(update.ids[0], update.ids[1]);
+
+    const closeBox = async () => adapter.changeContainer({ type: 'close', spi: source, revision: await revision(source), commandId: cmd() });
+    const reopenBox = async () => adapter.changeContainer({ type: 'reopen', spi: source, revision: await revision(source), commandId: cmd() });
+    assert.equal((await closeBox()).status, 'ok');
+    await assert.rejects(reopenBox(), /lost committed response/);
+    assert.equal((await closeBox()).status, 'ok');
+    assert.equal((await reopenBox()).status, 'ok');
+    assert.equal((await adapter.getContainer(source))?.container.status, 'open');
+    assert.notEqual(reopen.ids[0], reopen.ids[1]);
+
+    const removeItem = async () => adapter.changeContainer({ type: 'remove', spi: source, revision: await revision(source), shipmentSpi: spi, commandId: cmd() });
+    await assert.rejects(removeItem(), /lost committed response/);
+    await assign();
+    assert.equal((await removeItem()).status, 'ok');
+    assert.equal((await postal.lookup(spi)).kind, 'found');
+    assert.notEqual(remove.ids[0], remove.ids[1]);
+
+    await assign();
+    const moveItem = async (from: string, to: string) => adapter.changeContainer({ type: 'move', spi: from,
+      revision: await revision(from), target: { spi: to, revision: await revision(to) }, shipmentSpi: spi, commandId: cmd() });
+    await assert.rejects(moveItem(source, target), /lost committed response/);
+    assert.equal((await moveItem(target, source)).status, 'ok');
+    assert.equal((await moveItem(source, target)).status, 'ok');
+    assert.deepEqual((await postal.getContainerContents({ containerSpi: target }))?.items.map(item => item.membership.spi), [spi]);
+    assert.notEqual(move.ids[0], move.ids[2]);
+  } finally { db.close(); }
+}));
+
+results.push(await runCheck('9. Creating or assigning to new tare after undo uses a new command', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const create = loseFirstResponse(postal.createContainer);
+    const assign = loseFirstResponse(postal.assign);
+    const adapter = new SharedPostalAdapter({ ...postal, createContainer: create.call, assign: assign.call });
+    const route = primaryRoute((await adapter.getContainerCatalog()).routes);
+    const draft = { route, contents: 'Заказные', tareModelId: 'box_standard' };
+    const createBox = () => adapter.changeContainer({ type: 'create', commandId: cmd(), draft });
+    await assert.rejects(createBox(), /lost committed response/);
+    const [discarded] = await adapter.listContainers();
+    assert(discarded);
+    assert.equal((await adapter.changeContainer({ type: 'discard', spi: discarded.spi, revision: discarded.revision, commandId: cmd() })).status, 'discarded');
+    const replacement = await createBox();
+    assert.equal(replacement.status, 'ok');
+    assert.notEqual(replacement.detail.container.spi, discarded.spi);
+    assert.notEqual(create.ids[0], create.ids.at(-1));
+    assert.equal((await adapter.listContainers()).length, 1);
+
+    const spi = demoSpi.returned;
+    const assignToNewBox = async () => {
+      const item = await adapter.lookup(spi);
+      assert.equal(item.status, 'found');
+      const preview = await adapter.evaluate(item.shipment);
+      return adapter.assign({ commandId: cmd(), previewId: preview.previewId!, create: draft });
+    };
+    await assert.rejects(assignToNewBox(), /lost committed response/);
+    const member = await adapter.lookup(spi);
+    assert.equal(member.status, 'already_assigned');
+    const original = (await adapter.getContainer(member.containerSpi))!.container;
+    assert.equal((await adapter.changeContainer({ type: 'remove', spi: original.spi,
+      revision: original.revision, shipmentSpi: spi, commandId: cmd() })).status, 'ok');
+    const assigned = await assignToNewBox();
+    assert.equal(assigned.status, 'assigned');
+    assert.notEqual(assigned.operation.container.spi, original.spi);
+    assert.notEqual(assign.ids[0], assign.ids[1]);
+    const members = await db.read(tx => tx.all('memberships'));
+    assert.deepEqual(members.map(item => [item.spi, item.containerSpi]), [[spi, assigned.operation.container.spi]]);
+  } finally { db.close(); }
+}));
+
+results.push(await runCheck('10. New manifest, PDF generation and print attempts use current state after a lost response', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    let renderFails = true;
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, async () => {
+      if (renderFails) throw new Error('render failed');
+      return stubPdf();
+    });
+    const manifest = loseFirstResponse(postal.ensureManifest);
+    const pdf = loseFirstResponse(postal.generatePdf);
+    const print = loseFirstResponse(postal.startPrint);
+    const adapter = new SharedPostalAdapter({ ...postal, ensureManifest: manifest.call, generatePdf: pdf.call, startPrint: print.call });
+    const item = await adapter.lookup(demoSpi.returned);
+    assert.equal(item.status, 'found');
+    const preview = await adapter.evaluate(item.shipment);
+    const assigned = await adapter.assign({ commandId: cmd(), previewId: preview.previewId!,
+      create: { route: preview.route!, contents: 'Заказные', tareModelId: 'box_standard' } });
+    assert.equal(assigned.status, 'assigned');
+    const spi = assigned.operation.container.spi;
+    const close = async () => adapter.changeContainer({ type: 'close', spi, commandId: cmd(),
+      revision: (await adapter.getContainer(spi))!.container.revision });
+    assert.equal((await close()).status, 'ok');
+    await assert.rejects(adapter.ensureManifest(), /lost committed response/);
+    assert.equal((await adapter.changeContainer({ type: 'reopen', spi, commandId: cmd(),
+      revision: (await adapter.getContainer(spi))!.container.revision })).status, 'ok');
+    assert.equal((await close()).status, 'ok');
+    const next = await adapter.ensureManifest();
+    assert.equal(next.status, 'ok');
+    assert.equal(next.value.version, 2);
+    assert.notEqual(manifest.ids[0], manifest.ids[1]);
+    const id = next.value.id;
+
+    await assert.rejects(adapter.generatePdf(id), /lost committed response/);
+    renderFails = false;
+    const ready = await adapter.generatePdf(id);
+    assert.equal(ready.status, 'ok');
+    assert.equal(ready.value.generation, 'generated');
+    assert.notEqual(pdf.ids[0], pdf.ids[1]);
+
+    await assert.rejects(adapter.startPrint(id), /lost committed response/);
+    const pending = await adapter.startPrint(id);
+    assert.equal(pending.status, 'ok');
+    assert.equal(pending.value.id, 'print-' + print.ids[0]);
+    assert.equal((await adapter.recordPrintResult(pending.value.id, 'cancelled')).status, 'ok');
+    const nextPrint = await adapter.startPrint(id);
+    assert.equal(nextPrint.status, 'ok');
+    assert.equal(nextPrint.value.id, 'print-' + print.ids[1]);
+    assert.notEqual(print.ids[0], print.ids[1]);
+    assert.deepEqual((await postal.getWorkspaceState()).printAttempts.map(item => [item.id, item.outcome]).sort(),
+      [[pending.value.id, 'cancelled'], [nextPrint.value.id, 'pending']].sort());
+  } finally { db.close(); }
 }));
 
 if (!results.every(Boolean)) {

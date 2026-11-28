@@ -124,7 +124,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
       setEvaluation(undefined);
       setLookup(undefined);
       if (inputRevision.current === revision) setRaw('');
-      setOperations(previous => [result.operation, ...previous]);
+      setOperations(previous => [result.operation, ...previous.filter(item => item.shipment.spi !== result.operation.shipment.spi)]);
       requestAnimationFrame(() => scanner.current?.focus());
     });
   }
