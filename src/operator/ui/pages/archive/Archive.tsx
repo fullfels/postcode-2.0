@@ -1,3 +1,4 @@
+import { useWorkspaceFocus } from '../../hooks/useWorkspaceFocus';
 import { useEffect, useState } from 'react';
 import type { ArchiveDetail, ArchiveField, ArchiveQuery, ArchiveResults } from '../../../contracts/Dispatch';
 import type { DocumentVersion } from '../../../contracts/Documents';
@@ -24,6 +25,7 @@ export function Archive({ service, id, versionId, params }: { service: PostalVie
 }
 
 function ArchiveSearch({ service, params }: { service: PostalViewService; params: string }) {
+  const focusRevision = useWorkspaceFocus(service);
   const options = new URLSearchParams(params);
   const tab: Tab = options.get('tab') === 'containers' ? 'containers' : options.get('tab') === 'documents' ? 'documents' : 'departures';
   const [data, setData] = useState<ArchiveResults>();
@@ -36,7 +38,7 @@ function ArchiveSearch({ service, params }: { service: PostalViewService; params
     const query: ArchiveQuery = { field, text, from, to, direction };
     void service.searchArchive(query).then(value => { if (active) setData(value); }, () => { if (active) setError('Не удалось выполнить поиск в архиве.'); });
     return () => { active = false; };
-  }, [params, service]);
+  }, [params, service, focusRevision]);
 
   function tabLink(next: Tab) {
     const updated = new URLSearchParams(params);
@@ -77,7 +79,7 @@ function ArchiveSearch({ service, params }: { service: PostalViewService; params
             <td className="mono">{item.id}</td><td>{item.date}</td><td>{moscowTime(item.transferredAt)}</td><td>{item.office}</td><td>{item.totalPlaces}</td>
             <td>{item.manifest ? <><span className="mono">{item.manifest.number}</span><small>Версия {item.manifest.version}</small></> : '—'}</td>
             <td><span className="status">Передано</span></td><td><a className="context-link" href={archiveLink(item.id, params)}>Подробнее</a></td>
-          </tr>) : tab === 'containers' ? data.containers.map(({ departureId, snapshot: { container, grossG } }) => <tr key={container.spi}>
+          </tr>) : tab === 'containers' ? data.containers.map(({ departureId, snapshot: { container, grossG } }) => <tr key={departureId + ':' + container.spi}>
             <td className="mono">{container.spi}</td><td>{container.route.containerDirection} / {container.route.manifestDirection}</td><td>{container.tare}</td><td>{grams(grossG)}</td>
             <td><a className="context-link mono" href={archiveLink(departureId, params)}>{departureId}</a></td>
             <td><a className="context-link" href={'#containers/' + container.spi}>Открыть состав</a></td>
@@ -105,13 +107,14 @@ function DocumentRow({ id, version, transferredAt, returnQuery, back }: { id: st
 }
 
 function ArchiveCard({ service, id, back }: { service: PostalViewService; id: string; back: string }) {
+  const focusRevision = useWorkspaceFocus(service);
   const [detail, setDetail] = useState<ArchiveDetail | null>();
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
     void service.getArchiveDetail(id).then(value => { if (active) setDetail(value ?? null); }, () => { if (active) setError('Не удалось загрузить архивную карточку.'); });
     return () => { active = false; };
-  }, [id, service]);
+  }, [id, service, focusRevision]);
   const snapshot = detail?.snapshot;
   const byTare = new Map<string, number>();
   for (const place of snapshot?.containers ?? []) byTare.set(place.container.tare, (byTare.get(place.container.tare) ?? 0) + 1);

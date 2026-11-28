@@ -28,10 +28,31 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
   const [message, setMessage] = useState(initialDetail ? 'Ёмкость создана' : '');
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [transferRefresh, setTransferRefresh] = useState(0);
   const lock = useRef(false);
   const hasDetail = useRef(Boolean(initialDetail));
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const actionButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const menuRef = useRef<HTMLDivElement>(null);
+  const panelReturnFocusRef = useRef<HTMLElement | null>(null);
+  const labelLinkRef = useRef<HTMLAnchorElement>(null);
+  const updateButtonRef = useRef<HTMLButtonElement>(null);
+  const reopenButtonRef = useRef<HTMLButtonElement>(null);
   const formOpen = Boolean(panel);
   hasDetail.current = Boolean(detail);
+
+  useEffect(() => {
+    if (!menu) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && (menuRef.current?.contains(target) || actionButtonRefs.current.get(menu)?.contains(target))) return;
+      setMenu('');
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [menu]);
 
   useEffect(() => {
     // Keep the displayed revision and the confirmation together while the form is open.
@@ -57,11 +78,27 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
   const gross = container.measuredGrossG ?? container.grossG;
   const visible = shipments.filter(item => item.spi.includes(search.trim().toUpperCase()));
 
-  function show(next: Panel) { setMenu(''); setError(''); setMessage(''); setPanel(next); }
+  function show(next: Panel, trigger?: HTMLElement | null) {
+    panelReturnFocusRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setMenu('');
+    setError('');
+    setMessage('');
+    setPanel(next);
+  }
   function dismiss() { setPanel(undefined); setError(''); }
+
+  function resolvePanelFocus() {
+    const saved = panelReturnFocusRef.current;
+    if (saved && saved.isConnected && !saved.hasAttribute('disabled')) return saved;
+    if (panel?.type === 'close') return labelLinkRef.current ?? headingRef.current;
+    if (panel?.type === 'reopen') return updateButtonRef.current ?? headingRef.current;
+    if (panel?.type === 'remove' || panel?.type === 'move') return searchInputRef.current ?? headingRef.current;
+    return reopenButtonRef.current ?? updateButtonRef.current ?? headingRef.current;
+  }
 
   type Change = Exclude<ContainerCommand, { type: 'create' }>;
   type Action<T = Change> = T extends Change ? Omit<T, 'commandId' | 'spi' | 'revision'> : never;
+  const staleErrors = new Set(['stale_state', 'closed', 'departure_transferred', 'container_not_empty', 'empty_container', 'incompatible']);
   async function change(action: Action) {
     if (lock.current) return;
     lock.current = true;
@@ -75,11 +112,18 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
         return;
       }
       if (result.status !== 'ok') {
-        setError(containerErrors[result.status]);
-        if (result.status === 'stale_state') {
+        if (staleErrors.has(result.status)) {
           const fresh = await service.getContainer(spi).catch(() => undefined);
-          if (fresh) setDetail(fresh);
+          if (fresh === undefined) {
+            dismiss();
+            setDetail(null);
+            setError('Ёмкость удалена или недоступна.');
+            return;
+          }
+          setDetail(fresh);
+          if (action.type === 'move') setTransferRefresh(value => value + 1);
         }
+        setError(containerErrors[result.status]);
         return;
       }
       setDetail(result.detail);
@@ -119,11 +163,11 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
   return <div className="containers-page">
     <a className="back-link" href="#containers">‹ Все ёмкости</a>
     <div className="container-heading">
-      <div className="container-title"><h1>Ёмкость <span className="mono">{spi}</span></h1><ContainerStatus status={container.status} /></div>
-      {isOpen ? <div className="close-container-action"><button className="primary" disabled={!itemCount} onClick={() => show({ type: 'close' })}>Закрыть ёмкость</button>
+      <div className="container-title"><h1 ref={headingRef} tabIndex={-1}>Ёмкость <span className="mono">{spi}</span></h1><ContainerStatus status={container.status} /></div>
+      {isOpen ? <div className="close-container-action"><button className="primary" disabled={!itemCount} onClick={event => show({ type: 'close' }, event.currentTarget)}>Закрыть ёмкость</button>
         {!itemCount && <><small>Вложите отправление или уберите пустую тару из вывоза.</small>
-          <button onClick={() => show({ type: 'discard' })}>Убрать пустую ёмкость</button></>}</div> :
-        container.status === 'closed' ? <a className="primary-link" href={'#documents/' + spi}>Ярлык и печать</a> :
+          <button onClick={event => show({ type: 'discard' }, event.currentTarget)}>Убрать пустую ёмкость</button></>}</div> :
+        container.status === 'closed' ? <a ref={labelLinkRef} className="primary-link" href={'#documents/' + spi}>Ярлык и печать</a> :
           archiveId && <a className="primary-link" href={'#archive/' + encodeURIComponent(archiveId)}>Открыть архив</a>}
     </div>
     {message && <div className="notice success" role="status">
@@ -144,16 +188,31 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
           {isOpen && <p>Для добавления отправлений перейдите в раздел <a className="context-link" href="#processing">Обработка</a>.</p>}
         </div> : <>
         <div className="container-heading"><h2>Состав ёмкости</h2><small>Отправлений: {itemCount}</small></div>
-        <label className="search-control"><Search /><input aria-label="Найти отправление по ШИ" placeholder="Найти отправление по ШИ" disabled={!itemCount} value={search} onChange={event => setSearch(event.target.value)} /></label>
+        <label className="search-control"><Search /><input ref={searchInputRef} aria-label="Найти отправление по ШИ" placeholder="Найти отправление по ШИ" disabled={!itemCount} value={search} onChange={event => setSearch(event.target.value)} /></label>
         <div className="table-scroll composition-scroll"><table aria-label="Состав ёмкости"><thead><tr>
           {['ШИ отправления', 'Происхождение', 'Вид', 'Категория', 'Масса', ...(isOpen ? ['Действия'] : [])].map(label => <th key={label}>{label}</th>)}
         </tr></thead><tbody>{visible.map(item => <tr key={item.spi}>
           <td className="mono">{item.spi}</td><td>{originLabels[item.origin]}</td><td>{item.kind}</td><td>{item.category}</td><td>{grams(item.weightG)}</td>
-          {isOpen && <td><button className="icon more" aria-label={'Действия с ' + item.spi} aria-expanded={menu === item.spi}
+          {isOpen && <td><button ref={node => { if (node) actionButtonRefs.current.set(item.spi, node); else actionButtonRefs.current.delete(item.spi); }}
+            className="icon more" aria-label={'Действия с ' + item.spi} aria-expanded={menu === item.spi}
             onClick={() => setMenu(menu === item.spi ? '' : item.spi)}><MoreHorizontal /></button>
-            {menu === item.spi && <div className="row-actions" onKeyDown={event => { if (event.key === 'Escape') setMenu(''); }}>
-              <button onClick={() => show({ type: 'remove', shipment: item })}>Исключить</button>
-              <button onClick={() => show({ type: 'move', shipment: item })}>Перенести</button>
+            {menu === item.spi && <div ref={menuRef} className="row-actions" onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                const trigger = actionButtonRefs.current.get(item.spi);
+                setMenu('');
+                trigger?.focus();
+                return;
+              }
+              const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button'));
+              const index = items.indexOf(document.activeElement as HTMLButtonElement);
+              if (event.key === 'ArrowDown') { event.preventDefault(); items[(index + 1) % items.length]?.focus(); }
+              else if (event.key === 'ArrowUp') { event.preventDefault(); items[(index - 1 + items.length) % items.length]?.focus(); }
+              else if (event.key === 'Home') { event.preventDefault(); items[0]?.focus(); }
+              else if (event.key === 'End') { event.preventDefault(); items.at(-1)?.focus(); }
+            }}>
+              <button onClick={() => show({ type: 'remove', shipment: item }, actionButtonRefs.current.get(item.spi))}>Исключить</button>
+              <button onClick={() => show({ type: 'move', shipment: item }, actionButtonRefs.current.get(item.spi))}>Перенести</button>
             </div>}</td>}
         </tr>)}{unresolved.map(item => <tr key={item}><td className="mono">{item}</td><td colSpan={isOpen ? 5 : 4}>Реквизиты отправления недоступны в общем контракте</td></tr>)}
         {!visible.length && !unresolved.length && <tr><td colSpan={isOpen ? 6 : 5}>Отправления не найдены</td></tr>}</tbody></table></div>
@@ -161,16 +220,17 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
       </section>
       <section className="card requisites"><h2>Реквизиты тары</h2>
         <dl>{requisites.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-        {isOpen ? <><small>При закрытии можно указать измеренную массу.</small><button onClick={() => show({ type: 'update' })}>Изменить реквизиты</button>
+        {isOpen ? <><small>При закрытии можно указать измеренную массу.</small><button ref={updateButtonRef} onClick={event => show({ type: 'update' }, event.currentTarget)}>Изменить реквизиты</button>
           </> :
-          container.status === 'closed' ? <><small>Для изменения состава переоткройте ёмкость.</small><button onClick={() => show({ type: 'reopen' })}>Переоткрыть ёмкость</button></> :
+          container.status === 'closed' ? <><small>Для изменения состава переоткройте ёмкость.</small><button ref={reopenButtonRef} onClick={event => show({ type: 'reopen' }, event.currentTarget)}>Переоткрыть ёмкость</button></> :
             <p className="notice warning">Ёмкость передана. Состав и реквизиты зафиксированы.</p>}
       </section>
     </div>
 
     {panel?.type === 'move' && <Transfer service={service} detail={detail} shipment={panel.shipment} error={error} busy={busy}
+      refreshSignal={transferRefresh} returnFocusTo={resolvePanelFocus}
       dismiss={dismiss} confirm={target => change({ type: 'move', shipmentSpi: panel.shipment.spi, target })} />}
-    {panel && panel.type !== 'move' && <Drawer modal={panel.type !== 'update'} title={panelLabels[panel.type]} close={dismiss} busy={busy}>
+    {panel && panel.type !== 'move' && <Drawer modal={panel.type !== 'update'} title={panelLabels[panel.type]} close={dismiss} busy={busy} returnFocusTo={resolvePanelFocus}>
       <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }} onSubmit={confirm}>
         <p className="mono">{spi} · {container.tare}</p>
         {panel.type === 'update' && <>
@@ -196,10 +256,12 @@ export function ContainerCard({ service, spi, initialDetail }: { service: Postal
   </div>;
 }
 
-function Transfer({ service, detail, shipment, busy, error, dismiss, confirm }: {
+function Transfer({ service, detail, shipment, busy, error, refreshSignal, returnFocusTo, dismiss, confirm }: {
   service: PostalViewService; detail: ContainerDetail; shipment: Shipment; busy: boolean; error: string;
+  refreshSignal: number; returnFocusTo(): HTMLElement | null;
   dismiss(): void; confirm(target: { spi: string; revision: number }): void;
 }) {
+  const focusRevision = useWorkspaceFocus(service);
   const [candidates, setCandidates] = useState<ContainerCandidate[]>();
   const [refresh, setRefresh] = useState(0);
   const [readError, setReadError] = useState('');
@@ -210,13 +272,16 @@ function Transfer({ service, detail, shipment, busy, error, dismiss, confirm }: 
   useEffect(() => {
     let active = true;
     setReadError('');
-    void service.getTransferCandidates(source.spi, shipment.spi).then(value => { if (active) setCandidates(value); },
-      () => { if (active) setReadError('Не удалось загрузить целевые ёмкости.'); });
+    void service.getTransferCandidates(source.spi, shipment.spi).then(value => {
+      if (!active) return;
+      setCandidates(value);
+      setSpi(current => (current && value.some(item => item.spi === current && item.compatible) ? current : ''));
+    }, () => { if (active) setReadError('Не удалось загрузить целевые ёмкости.'); });
     return () => { active = false; };
-  }, [service, source.spi, source.revision, shipment.spi, refresh]);
+  }, [service, source.spi, source.revision, shipment.spi, refresh, refreshSignal, focusRevision]);
   const selected = candidates?.find(item => item.spi === spi && item.compatible);
 
-  return <Drawer wide title="Перенос отправления" close={dismiss} busy={busy}>
+  return <Drawer wide title="Перенос отправления" close={dismiss} busy={busy} returnFocusTo={returnFocusTo}>
     <div className="stack transfer-body">
       <p>Выберите совместимую ёмкость и физически перенесите отправление.</p>
       <div className="transfer-details"><strong className="mono">{shipment.spi}</strong> · {originLabels[shipment.origin]} · {grams(shipment.weightG)}

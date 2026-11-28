@@ -1195,6 +1195,88 @@ results.push(await runCheck('12. Full 11,422-row registry lookup census, unsuppo
   }
 }));
 
+results.push(await runCheck('13. Manual save surfaces specific errors for registry duplicates, invalid SPI and eligibility blocks', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const adapter = new SharedPostalAdapter(postal);
+
+    const baseManual = {
+      spi: demoSpi.returned,
+      origin: 'return' as const,
+      kind: 'letter' as const,
+      category: 'declared_value' as const,
+      weightG: 25,
+      postalIndex: '101760',
+      countryCode: '643',
+      permissionGrounds: { operatorConfirmed: true as const, basisCode: 'synthetic_demo_confirmation' as const },
+    };
+
+    await assert.rejects(
+      adapter.saveManual(baseManual),
+      error => error instanceof Error && error.message.includes(demoSpi.returned) && error.message.includes('уже есть в базе'),
+    );
+    await assert.rejects(
+      adapter.saveManual({ ...baseManual, spi: 'IN261116008985' }),
+      error => error instanceof Error && error.message.includes('IN261116008985') && error.message.includes('уже есть в базе'),
+    );
+    await assert.rejects(
+      adapter.saveManual({ ...baseManual, spi: 'BAD' }),
+      error => error instanceof Error && error.message.includes('Неверный формат ШИ'),
+    );
+    await assert.rejects(
+      adapter.saveManual({ ...baseManual, spi: demoSpi.conflict }),
+      error => error instanceof Error && error.message.includes('Источники расходятся в разрешении на отправку'),
+    );
+    await assert.rejects(
+      adapter.saveManual({ ...baseManual, spi: demoSpi.missing, postalIndex: '12' }),
+      error => error instanceof Error && error.message.includes('Заполните недостающие реквизиты'),
+    );
+  } finally {
+    db.close();
+  }
+}));
+
+results.push(await runCheck('14. Archive text date search matches Europe/Moscow transfer date rather than UTC date', async () => {
+  const db = await openPostalDatabase(crypto.randomUUID());
+  try {
+    const { postal } = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf);
+    const adapter = new SharedPostalAdapter(postal);
+
+    const item = await found(postal, demoSpi.returned);
+    const ev = await postal.evaluate({ shipment: item });
+    assert(ev.routing.kind === 'single');
+    const c = unwrap(await postal.assign({
+      commandId: cmd(), shipment: item, previewId: ev.previewId, pair: ev.routing.pair,
+      target: { kind: 'new', tareModel: 'box_standard', containerType: 'box', contentsType: 'registered' },
+    })).container;
+    const { transferred } = await closeAndTransfer(postal, c);
+
+    // Patch transferredAt to 2026-11-28T21:30:00.000Z (= 2026-11-29 00:30 Europe/Moscow)
+    const utcEveningMskNextDay = '2026-11-28T21:30:00.000Z';
+    await db.write(async tx => {
+      const dep = await tx.get('departures', transferred.departure.id);
+      const tr = await tx.get('transfers', transferred.departure.id);
+      assert(dep && tr);
+      dep.transferredAt = utcEveningMskNextDay;
+      tr.snapshot.transferredAt = utcEveningMskNextDay;
+      await tx.put('departures', dep);
+      await tx.put('transfers', tr);
+    });
+
+    const mskIso = await adapter.searchArchive({ text: '2026-11-29', field: 'departure' });
+    const mskRu = await adapter.searchArchive({ text: '29.11.2026', field: 'all' });
+    const utcOnly = await adapter.searchArchive({ text: '2026-11-28', field: 'departure' });
+    const utcRuOnly = await adapter.searchArchive({ text: '28.11.2026', field: 'all' });
+    assert.equal(mskIso.departures.length, 1);
+    assert.equal(mskRu.departures.length, 1);
+    assert.equal(utcOnly.departures.length, 0);
+    assert.equal(utcRuOnly.departures.length, 0);
+  } finally {
+    db.close();
+  }
+}));
+
 if (!results.every(Boolean)) {
   process.exitCode = 1;
 } else {

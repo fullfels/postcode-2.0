@@ -6,6 +6,18 @@ import type { DocumentResult, DocumentVersion, PrintAttempt } from '../contracts
 import type { ArchiveDetail, ArchiveQuery, ArchiveResults, Departure, DepartureResult } from '../contracts/Dispatch.ts';
 import { attempt, categories, container, contents, documents, groups, models, shipment, snapshot, tares, transport } from './projections.ts';
 
+const WORKSPACE_SYNC_CHANNEL = 'outgoing-post-office-sync';
+const moscowPartsFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+function moscowDateIso(value: string): string | undefined {
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return undefined;
+  const parts = Object.fromEntries(moscowPartsFormatter.formatToParts(parsed).map(part => [part.type, part.value]));
+  return parts.year && parts.month && parts.day ? `${parts.year}-${parts.month}-${parts.day}` : undefined;
+}
+
 function canonical(value: unknown): string | undefined {
   if (value !== null && typeof value === 'object' && 'toJSON' in value && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
     return canonical((value as { toJSON: () => unknown }).toJSON());
@@ -134,9 +146,19 @@ export class SharedPostalAdapter implements U.PostalViewService {
   private readonly knownContainers = new Map<string, S.ContainerView>();
   private workspace?: S.WorkspaceState;
   private catalog?: S.PostalCatalogs;
+  private readonly channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(WORKSPACE_SYNC_CHANNEL) : undefined;
 
   constructor(core: SharedService) {
     this.core = core;
+    (this.channel as unknown as { unref?: () => void } | undefined)?.unref?.();
+  }
+
+  close() {
+    this.channel?.close();
+  }
+
+  private notifyWorkspaceChange() {
+    this.channel?.postMessage({ type: 'workspace-updated' });
   }
 
   async refreshWorkspace() { await this.read(); }
@@ -169,6 +191,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
     const result = await invoke(structuredClone(command));
     if (this.uncertain.get(key) === command) this.uncertain.delete(key);
     if (result.ok || result.error.code === 'stale_state') await this.read().catch(() => {});
+    if (result.ok) this.notifyWorkspaceChange();
     return result;
   }
 
@@ -286,7 +309,33 @@ export class SharedPostalAdapter implements U.PostalViewService {
       if (result.error.code === 'catalog_unavailable') throw new Error(catalogUnavailable(result.error.catalogVersion));
       if (result.error.code === 'already_assigned') return { status: 'already_assigned', containerSpi: result.error.containerSpi };
       if (result.error.code === 'not_eligible') {
-        if (result.error.eligibility.kind === 'blocked') throw new Error(eligibilityReasons[result.error.eligibility.reasonCode]);
+        if (result.error.eligibility.kind === 'blocked') {
+          const baseReason = eligibilityReasons[result.error.eligibility.reasonCode];
+          const fields = (result.error.eligibility.blockingFields ?? [])
+            .map(field => fieldLabels[field] ?? field);
+          throw new Error(fields.length ? `${baseReason} Поля: ${fields.join(', ')}.` : baseReason);
+        }
+      }
+      if (result.error.code === 'command_id_conflict') {
+        throw new Error('Конфликт повторной отправки команды. Закройте и повторите сохранение.');
+      }
+      if (result.error.code === 'validation_error') {
+        if (result.error.fields.includes('spi')) {
+          const existing = await this.core.lookup(spi).catch(() => undefined);
+          if (existing?.kind === 'invalid_format') {
+            throw new Error('Неверный формат ШИ. Допустимы IN + 12 цифр или 2 латинские буквы + 10 цифр + 2 латинские буквы.');
+          }
+          if (existing && existing.kind !== 'not_found') {
+            throw new Error(`ШИ ${spi} уже есть в базе или зарегистрирован вручную. Выполните поиск этого ШИ.`);
+          }
+          throw new Error('Некорректный ШИ отправления.');
+        }
+        if (result.error.fields.includes('permissionGrounds')) {
+          throw new Error('Подтвердите основание допуска для сохранения ручной карточки.');
+        }
+        if (result.error.fields.includes('shipment')) {
+          throw new Error('Проверьте обязательные реквизиты отправления (происхождение, вид, категорию, массу и индекс).');
+        }
       }
       throw new Error('Карточку сохранить не удалось. Проверьте ШИ, реквизиты и подтвердите основание допуска.');
     }
@@ -769,9 +818,11 @@ export class SharedPostalAdapter implements U.PostalViewService {
       if (!dep.transferredAt) continue;
       if (exactDeparture && dep.id.toLowerCase() !== t) continue;
       const versions = documents(entry.documents, entry.printAttempts);
+      const moscowIso = moscowDateIso(dep.transferredAt);
+      const moscowRu = moscowIso ? moscowIso.split('-').reverse().join('.') : undefined;
       const general = !t || (allows('departure') && (exactDeparture
         ? dep.id.toLowerCase() === t
-        : match(dep.id, dep.date, dep.date?.split('-').reverse().join('.'), dep.transferredAt.slice(0, 10))));
+        : match(dep.id, dep.date, dep.date?.split('-').reverse().join('.'), moscowIso, moscowRu)));
       const matchingDoc = versions.filter(doc => t && allows('document') && match(doc.number));
       const places = entry.containers.filter(item => (!query.direction || [item.containerDirection, item.manifestDirection].some(value => value.includes(query.direction!))) &&
         (general || allows('container') && match(item.spi) || allows('shipment') && match(...item.itemSpis) ||

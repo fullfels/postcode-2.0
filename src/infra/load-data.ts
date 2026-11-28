@@ -1,5 +1,5 @@
 import { createPostalWorkspace, type DemoCatalog } from '../application/postal.ts';
-import { openPostalDatabase } from './postal-db.ts';
+import { openPostalDatabase, type OpenDatabaseOptions } from './postal-db.ts';
 import type { PlanCatalog, RegistryCatalog, TareCatalog } from '../domain/catalog.ts';
 
 async function loadCatalog<T>(file: string): Promise<T> {
@@ -8,14 +8,14 @@ async function loadCatalog<T>(file: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export async function loadPostalWorkspace() {
+export async function loadPostalWorkspace(options?: OpenDatabaseOptions) {
   const [registry, plan, tare, demo] = await Promise.all([
     loadCatalog<RegistryCatalog>('registry.json'),
     loadCatalog<PlanCatalog>('plan.json'),
     loadCatalog<TareCatalog>('tare.json'),
     loadCatalog<DemoCatalog>('demo.json'),
   ]);
-  const database = await openPostalDatabase();
+  const database = await openPostalDatabase(undefined, options);
   try {
     let failNext = new URLSearchParams(window.location.search).get('pdf') === 'fail-once';
     const workspace = createPostalWorkspace(registry, plan, tare, demo, database, async input => {

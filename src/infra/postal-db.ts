@@ -87,8 +87,14 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-export async function openPostalDatabase(name = 'outgoing-post-office') {
+export interface OpenDatabaseOptions {
+  onBlocked?: () => void;
+  onVersionChange?: () => void;
+}
+
+export async function openPostalDatabase(name = 'outgoing-post-office', options?: OpenDatabaseOptions) {
   const request = indexedDB.open(name, 3);
+  request.onblocked = () => options?.onBlocked?.();
   request.onupgradeneeded = event => {
     const db = request.result;
     if (event.oldVersion < 1) {
@@ -109,7 +115,13 @@ export async function openPostalDatabase(name = 'outgoing-post-office') {
     if (event.oldVersion < 3) db.createObjectStore('catalogs', { keyPath: 'version' });
   };
   const db = await result(request);
-  db.onversionchange = () => db.close();
+  let closed = false;
+  db.onversionchange = () => {
+    if (closed) return;
+    closed = true;
+    db.close();
+    options?.onVersionChange?.();
+  };
 
   async function transact<T>(mode: 'readonly' | 'readwrite', operation: (access: PostalWrite) => Promise<T>): Promise<T> {
     const transaction = db.transaction(tableNames, mode);
@@ -169,7 +181,10 @@ export async function openPostalDatabase(name = 'outgoing-post-office') {
     write<T>(operation: (access: PostalWrite) => Promise<T>) {
       return transact('readwrite', operation);
     },
-    close: () => db.close(),
+    close: () => {
+      closed = true;
+      db.close();
+    },
   };
 }
 

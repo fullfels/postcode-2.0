@@ -38,7 +38,7 @@ const subscribe = (listener: () => void) => {
 };
 const getHash = () => window.location.hash;
 
-function App({ service }: { service: PostalViewService }) {
+function App({ service, dbVersionChanged }: { service: PostalViewService; dbVersionChanged?: boolean }) {
   const [office, setOffice] = useState<string>();
   useEffect(() => {
     let active = true;
@@ -53,6 +53,10 @@ function App({ service }: { service: PostalViewService }) {
     try { return value && decodeURIComponent(value); } catch { return value; }
   };
   return <AppShell section={active} office={office}>
+    {dbVersionChanged && <div className="notice error" role="alert">
+      <span>Локальная база данных обновлена или очищена в другой вкладке. Перезагрузите страницу для продолжения работы.</span>
+      <button type="button" onClick={() => window.location.reload()}>Обновить страницу</button>
+    </div>}
     <Processing service={service} active={active === 'processing'} />
     {active === 'documents' && <Documents key={item} service={service} scope={item} office={office} />}
     {active === 'containers' && <Containers service={service} page={item} office={office} />}
@@ -64,23 +68,35 @@ function App({ service }: { service: PostalViewService }) {
 function ConnectedApp() {
   const [service, setService] = useState<PostalViewService>();
   const [error, setError] = useState('');
+  const [blocked, setBlocked] = useState(false);
+  const [dbVersionChanged, setDbVersionChanged] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     let close: (() => void) | undefined;
-    void loadPostalWorkspace().then(workspace => {
+    setBlocked(false);
+    setDbVersionChanged(false);
+    void loadPostalWorkspace({
+      onBlocked: () => { if (active) setBlocked(true); },
+      onVersionChange: () => { if (active) setDbVersionChanged(true); },
+    }).then(workspace => {
       if (!active) { workspace.close(); return; }
-      close = workspace.close;
-      setService(new SharedPostalAdapter(workspace.postal));
+      const adapter = new SharedPostalAdapter(workspace.postal);
+      close = () => {
+        adapter.close();
+        workspace.close();
+      };
+      setBlocked(false);
+      setService(adapter);
     }, () => {
       if (active) setError('Не удалось открыть рабочее место. Проверьте доступ к локальному хранилищу и повторите загрузку.');
     });
     return () => { active = false; close?.(); };
   }, [attempt]);
-  return service ? <App service={service} /> : <main>
+  return service ? <App service={service} dbVersionChanged={dbVersionChanged} /> : <main>
     <h1>Исходящая почта</h1>
     {error ? <><p role="alert">{error}</p><button onClick={() => { setError(''); setAttempt(value => value + 1); }}>Повторить загрузку</button></>
-      : <p role="status">Загрузка каталогов и состояния ОПС…</p>}
+      : <p role="status">{blocked ? 'Ожидается закрытие или обновление других вкладок для обновления базы данных…' : 'Загрузка каталогов и состояния ОПС…'}</p>}
   </main>;
 }
 

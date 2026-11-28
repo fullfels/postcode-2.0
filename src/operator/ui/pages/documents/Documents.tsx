@@ -51,6 +51,10 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
   const locked = useRef(false);
   const mounted = useRef(true);
   const foundScope = useRef(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const previewTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
+  const previewSourceIdRef = useRef<string | undefined>(undefined);
+  const returnFocusTargetRef = useRef<'trigger' | 'heading' | undefined>(undefined);
 
   const refresh = useCallback(async () => {
     if (archiveId) {
@@ -86,11 +90,27 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
 
   const view = data?.versions.find(item => item.id === preview?.id) ?? data?.extraVersions?.find(item => item.id === preview?.id);
   useEffect(() => {
-    if (preview && view && !current(view) && !preview.fromHistory) {
+    if (preview && data && !preview.fromHistory && (!view || !current(view))) {
+      returnFocusTargetRef.current = 'heading';
       setPreview(undefined);
-      setError(errors.superseded);
+      setError(view ? errors.superseded : errors.not_found);
     }
-  }, [view, preview]);
+  }, [data, view, preview]);
+
+  useEffect(() => {
+    if (preview || !returnFocusTargetRef.current) return;
+    const target = returnFocusTargetRef.current;
+    returnFocusTargetRef.current = undefined;
+    if (target === 'trigger') {
+      const returnId = previewSourceIdRef.current;
+      const button = returnId ? previewTriggerRefs.current.get(returnId) : undefined;
+      if (button?.isConnected && !button.hasAttribute('disabled')) {
+        button.focus();
+        return;
+      }
+    }
+    headingRef.current?.focus();
+  }, [preview]);
 
   async function run(action: () => Promise<void>) {
     if (locked.current) return;
@@ -142,9 +162,9 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
       let shown = false;
       try {
         const pdf = await service.getPdf(version.id);
-        if (pdf.status !== 'ok') { setError(errors[pdf.status]); return; }
+        if (pdf.status !== 'ok') { await refresh(); setError(errors[pdf.status]); return; }
         const attempt = await service.startPrint(version.id);
-        if (attempt.status !== 'ok') { setError(errors[attempt.status]); return; }
+        if (attempt.status !== 'ok') { await refresh(); setError(errors[attempt.status]); return; }
         if (windowForPdf && !windowForPdf.closed) {
           try { keepPopupPdf(windowForPdf, pdf.value); shown = true; } catch { /* A download remains available. */ }
         }
@@ -176,12 +196,22 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
   const labels = relevant.filter(version => version.kind === 'label' && version.generation === 'generated').length;
   const complete = manifest?.generation === 'generated' && labels === places.length;
   const replaced = data && data.reconciliationRevision > 0 && history.length > 0;
-  const showPdf = (version: DocumentVersion) => setPreview({ id: version.id, fromHistory: !current(version) });
+  const showPdf = (version: DocumentVersion) => {
+    previewSourceIdRef.current = version.id;
+    setPreview({ id: version.id, fromHistory: !current(version) });
+  };
+  const closePreview = () => {
+    returnFocusTargetRef.current = 'trigger';
+    setPreview(undefined);
+  };
 
   function documentRow(title: string, subtitle: string, version?: DocumentVersion, container?: Container) {
     const state = latest(version);
     return <tr key={container?.spi ?? 'manifest'} data-scoped={!!scope && container?.spi === scope}>
-      <td>{version?.generation === 'generated' ? <button className="text-button" onClick={() => showPdf(version)}>{title}</button> : <strong>{title}</strong>}
+      <td>{version?.generation === 'generated' ? <button ref={node => {
+        if (node) previewTriggerRefs.current.set(version.id, node);
+        else previewTriggerRefs.current.delete(version.id);
+      }} className="text-button" onClick={() => showPdf(version)}>{title}</button> : <strong>{title}</strong>}
         <small>{subtitle}</small></td>
       <td><span className="mono">{version?.number ?? '—'}</span>
         <small>{version ? 'Версия ' + version.version : 'Версия не создана'}</small></td>
@@ -216,9 +246,9 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
       <DocumentPreview service={service} document={archivedVersion} office={documentOffice} close={closeArchive} print={() => startPrint(archivedVersion)} busy={busy}
         printLabel="Повторить печать" backLabel={returnQuery !== null ? '‹ К поиску в архиве' : '‹ К архивной карточке'} /> : <button className="text-button" onClick={closeArchive}>‹ К архивной карточке</button> :
     view && preview && (current(view) || preview.fromHistory) ?
-      <DocumentPreview key={view.id} service={service} document={view} office={view.ownerId === scope ? documentOffice ?? office : office} close={() => setPreview(undefined)} print={() => startPrint(view)} busy={busy} /> :
+      <DocumentPreview key={view.id} service={service} document={view} office={view.ownerId === scope ? documentOffice ?? office : office} close={closePreview} print={() => startPrint(view)} busy={busy} /> :
       <>
-        <div><h1>Документы</h1><p>Формирование ярлыков и общей накладной текущего вывоза</p></div>
+        <div><h1 ref={headingRef} tabIndex={-1}>Документы</h1><p>Формирование ярлыков и общей накладной текущего вывоза</p></div>
         {!data ? <p role="status">Загрузка документов…</p> : <>
           <section className="registry documents-register">
             <header><h2>Комплект текущего вывоза</h2><small>Вывоз {data.departureId} · {places.length} физических места</small></header>
@@ -250,7 +280,10 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
               <tbody>{history.map(version => <tr key={version.id}>
                 <td>{titleOf(version)}</td><td><span className="mono">{version.number}</span><small>Версия {version.version}</small></td>
                 <td><span className="status doc-neutral">Заменён</span></td>
-                <td>{version.generation === 'generated' ? <button onClick={() => showPdf(version)}>Просмотреть PDF</button> : generationLabels[version.generation]}</td>
+                <td>{version.generation === 'generated' ? <button ref={node => {
+                  if (node) previewTriggerRefs.current.set(version.id, node);
+                  else previewTriggerRefs.current.delete(version.id);
+                }} onClick={() => showPdf(version)}>Просмотреть PDF</button> : generationLabels[version.generation]}</td>
               </tr>)}</tbody></table></div>
           </section>}
           {relevant.some(version => version.generation === 'generation_failed') && <p className="notice error">Ошибка формирования PDF. Повторите формирование в строке документа.</p>}
@@ -262,7 +295,7 @@ export function Documents({ service, scope, archiveId, archiveVersion, archivePa
             complete && <p className={'notice ' + (data.readyForReconciliation ? 'success' : 'warning')}>{data.readyForReconciliation ? <span>Печать комплекта подтверждена. Для сверки физических мест перейдите в раздел <a className="context-link" href="#dispatch">Вывоз</a>.</span> : 'Комплект сформирован. Для сверки подтвердите печать актуальных документов.'}</p>}
         </>}
       </>}
-    {print && <Drawer modal title="Результат печати" busy={busy} close={() => setPrint(undefined)}>
+    {print && <Drawer modal title="Результат печати" busy={busy} close={() => { setPrint(undefined); setError(''); }}>
       <div className="stack print-result">
         <p><strong>{titleOf(print.version)}</strong><br /><span className="mono">{print.version.number}</span> · Версия {print.version.version}</p>
         {print.blocked ? <div className="notice warning">Окно PDF не открылось. Откройте сохранённый PDF через предпросмотр и используйте печать в браузере. Можно зафиксировать сбой открытия.</div> :

@@ -22,6 +22,9 @@ const reasons = {
 export function Processing({ service, active = true }: { service: PostalViewService; active?: boolean }) {
   const focusRevision = useWorkspaceFocus(service);
   const scanner = useRef<HTMLInputElement>(null);
+  const drawerOriginRef = useRef<HTMLElement | null>(null);
+  const drawerFormRef = useRef<HTMLFormElement>(null);
+  const cardActionRef = useRef<HTMLButtonElement>(null);
   const inputRevision = useRef(0);
   const [raw, setRaw] = useState('');
   const [lookup, setLookup] = useState<Lookup>();
@@ -35,6 +38,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
   const [manualCatalog, setManualCatalog] = useState<Awaited<ReturnType<PostalViewService['getManualCatalog']>>>();
   const [manualCatalogError, setManualCatalogError] = useState('');
   const [drawer, setDrawer] = useState<'containers' | 'edit' | 'manual' | 'create' | 'camera'>();
+  const [createRefresh, setCreateRefresh] = useState(0);
   const [filter, setFilter] = useState('');
   const [compatibleOnly, setCompatibleOnly] = useState(true);
   const [draftSpi, setDraftSpi] = useState('');
@@ -51,6 +55,23 @@ export function Processing({ service, active = true }: { service: PostalViewServ
       value => { if (current) setOperations(value); },
       () => { if (current) setError('Не удалось загрузить историю.'); },
     );
+    if (focusRevision > 0 && !drawer && !pending.current && shipment && !placed) {
+      const revision = inputRevision.current;
+      const stillCurrent = () => current && inputRevision.current === revision;
+      void service.lookup(shipment.spi).then(async fresh => {
+        if (!stillCurrent()) return;
+        if (fresh.status === 'already_assigned') {
+          setLookup(fresh);
+          setShipment(undefined);
+          setEvaluation(undefined);
+          setSelectedSpi('');
+          return;
+        }
+        if (fresh.status === 'found') {
+          await evaluate(shipment, evaluation?.route, stillCurrent);
+        }
+      }, () => {});
+    }
     return () => { current = false; };
   }, [service, active, focusRevision]);
 
@@ -114,10 +135,26 @@ export function Processing({ service, active = true }: { service: PostalViewServ
     void run(async () => {
       const result = await service.assign({ ...base, ...destination });
       if (result.status !== 'assigned') {
-        if (!create) await evaluate(shipment, evaluation.route);
+        if (result.status === 'already_assigned') {
+          const fresh = await service.lookup(shipment.spi).catch(() => undefined);
+          if (fresh?.status === 'already_assigned') {
+            if (drawerFormRef.current) delete drawerFormRef.current.dataset.unsaved;
+            drawerOriginRef.current = scanner.current;
+            setDrawer(undefined);
+            setLookup(fresh);
+            setShipment(undefined);
+            setEvaluation(undefined);
+            setSelectedSpi('');
+            setError('');
+            return;
+          }
+        }
+        await evaluate(shipment, evaluation.route);
+        if (create) setCreateRefresh(value => value + 1);
         setError(containerErrors[result.status]);
         return;
       }
+      drawerOriginRef.current = scanner.current;
       setDrawer(undefined);
       setPlaced(result.operation);
       setShipment(undefined);
@@ -144,57 +181,92 @@ export function Processing({ service, active = true }: { service: PostalViewServ
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const fields = new FormData(event.currentTarget);
-    const postalIndex = String(fields.get('postalIndex'));
+    const form = event.currentTarget;
+    const fields = new FormData(form);
+    const postalIndex = String(fields.get('postalIndex')).trim();
     void run(async () => {
       if (drawer === 'edit' && shipment) {
         await evaluate({ ...shipment, postalIndex });
+        delete form.dataset.unsaved;
         setDrawer(undefined);
       } else {
         if (!manualCatalog) return;
-        const value = <T extends string>(options: { code: T }[], key: string): T => {
+        const value = <T extends string>(options: { code: T }[], key: string, label: string): T => {
           const selected = options.find(option => option.code === fields.get(key));
-          if (!selected) throw new Error('Выберите значение из списка.');
+          if (!selected) throw new Error(`Выберите поле «${label}».`);
           return selected.code;
         };
-        if (fields.get('confirmed') !== 'on') return;
-        const input: ManualRegistration = {
-          spi: String(fields.get('spi')).trim().toUpperCase(), origin: value(manualCatalog.origin, 'origin'), kind: value(manualCatalog.kind, 'kind'), category: value(manualCatalog.category, 'category'),
-          weightG: Number(fields.get('weightG')), postalIndex, countryCode: value(manualCatalog.countryCode, 'countryCode'),
-          permissionGrounds: { operatorConfirmed: true, basisCode: value(manualCatalog.basisCode, 'basisCode') },
-        };
+        if (fields.get('confirmed') !== 'on') {
+          setError('Подтвердите основание допуска перед сохранением.');
+          return;
+        }
+        const weightG = Number(fields.get('weightG'));
+        if (!Number.isSafeInteger(weightG) || weightG <= 0) {
+          setError('Масса должна быть целым положительным числом граммов.');
+          return;
+        }
+        let input: ManualRegistration;
+        try {
+          input = {
+            spi: String(fields.get('spi')).trim().toUpperCase(),
+            origin: value(manualCatalog.origin, 'origin', 'Происхождение'),
+            kind: value(manualCatalog.kind, 'kind', 'Вид'),
+            category: value(manualCatalog.category, 'category', 'Категория'),
+            weightG,
+            postalIndex,
+            countryCode: value(manualCatalog.countryCode, 'countryCode', 'Код страны'),
+            permissionGrounds: { operatorConfirmed: true, basisCode: value(manualCatalog.basisCode, 'basisCode', 'Основание допуска') },
+          };
+        } catch (validationFailure) {
+          setError(validationFailure instanceof Error ? validationFailure.message : 'Проверьте обязательные поля карточки.');
+          return;
+        }
         let result: Lookup;
         try {
           result = await service.saveManual(input);
         } catch (failure) {
-          setError(failure instanceof Error && failure.message.startsWith('Карточку') ? failure.message :
+          setError(failure instanceof Error && failure.message ? failure.message :
             'Ручная карточка не сохранена. Проверьте ШИ, реквизиты и подтверждение допуска.');
           return;
         }
         if (result.status !== 'found') {
           setError(
             result.status === 'already_assigned'
-              ? 'Отправление уже вложено.'
+              ? `Отправление уже вложено в ёмкость ${result.containerSpi}.`
               : result.status === 'unsupported_record'
                 ? result.reason
                 : reasons[result.status],
           );
           return;
         }
+        delete form.dataset.unsaved;
         setLookup(result);
         setRaw(result.shipment.spi);
         await evaluate(result.shipment);
+        drawerOriginRef.current = null;
         setDrawer(undefined);
+        requestAnimationFrame(() => (cardActionRef.current ?? scanner.current)?.focus());
       }
     });
   }
 
+  function openDrawer(next: NonNullable<typeof drawer>, trigger?: HTMLElement | null) {
+    drawerOriginRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setError('');
+    setDrawer(next);
+  }
+
   function closeDrawer() {
+    if (drawer === 'manual' && drawerFormRef.current?.dataset.unsaved === 'true') {
+      if (!window.confirm('В ручной карточке есть несохранённые изменения. Закрыть без сохранения?')) return;
+    }
+    if (drawerFormRef.current) delete drawerFormRef.current.dataset.unsaved;
     setDrawer(undefined);
     setError('');
   }
 
-  function openContainers() {
+  function openContainers(trigger?: HTMLElement | null) {
+    drawerOriginRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setError('');
     setFilter('');
     setCompatibleOnly(true);
@@ -231,7 +303,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
           autoComplete="off" spellCheck={false} placeholder="Отсканируйте или введите ШИ" /></div>
         <button className="primary" disabled={busy}>{busy ? 'Подождите…' : 'Найти'}</button>
         <button type="button" className="camera-button" aria-label="Сканировать камерой" title="Сканировать камерой" disabled={busy}
-          onClick={() => { setError(''); setDrawer('camera'); }}><Camera size={20} aria-hidden="true" /></button>
+          onClick={event => openDrawer('camera', event.currentTarget)}><Camera size={20} aria-hidden="true" /></button>
       </div>
       <small role="status">{lookup?.status === 'found'
         ? (shipment?.source === 'manual'
@@ -271,7 +343,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
               onClick={() => void run(() => evaluate({ ...shipment, postalIndex: option.postalIndex }))}>
               {option.postalIndex} · {option.sourceLabel}
             </button>)}
-          </fieldset> : <button type="button" onClick={() => { setError(''); setDrawer('edit'); }}>Изменить реквизиты</button>}
+          </fieldset> : <button ref={cardActionRef} type="button" onClick={event => openDrawer('edit', event.currentTarget)}>Изменить реквизиты</button>}
         </section>
         <section className="card admission">
           {evaluation.status === 'blocked' ? <div className="notice error"><AlertCircle />{evaluation.reason ?? 'Отправка запрещена. Подтвердите истечение срока хранения по источнику.'}</div> :
@@ -309,8 +381,8 @@ export function Processing({ service, active = true }: { service: PostalViewServ
         {evaluation.route && !container && <p className="notice warning">{evaluation.canCreate
           ? 'Открытая совместимая ёмкость не найдена. Выберите новую тару.'
           : 'Подходящей тары нет. Сверьте массу и реквизиты отправления.'}</p>}
-        {evaluation.route && evaluation.canCreate && <button onClick={() => { setError(''); setDrawer('create'); }}>Открыть новую ёмкость</button>}
-        {evaluation.route && evaluation.candidates.length > 0 && <button onClick={openContainers}>Выбрать другую ёмкость</button>}
+        {evaluation.route && evaluation.canCreate && <button onClick={event => openDrawer('create', event.currentTarget)}>Открыть новую ёмкость</button>}
+        {evaluation.route && evaluation.candidates.length > 0 && <button onClick={event => openContainers(event.currentTarget)}>Выбрать другую ёмкость</button>}
         {container && <button className="primary" disabled={busy} onClick={() => assign()}>Подтвердить вложение</button>}
       </section>
     </div> : <div className="split">
@@ -335,7 +407,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
           {lookup.status === 'already_assigned' ? <span>Отправление уже вложено в ёмкость <b className="mono">{lookup.containerSpi}</b>. <a className="context-link" href={'#containers/' + lookup.containerSpi}>Открыть ёмкость</a></span> : reasons[lookup.status]}</div> :
           <div className="empty-message"><ScanBarcode /><h3>{busy ? 'Поиск отправления' : 'Ожидание сканирования'}</h3>
             <p>Текущее отправление отсутствует. Отсканируйте ШИ для начала обработки.</p></div>}
-      {(!lookup || lookup.status === 'not_found') && !placed && <button onClick={() => { setError(''); setDrawer('manual'); }}>Зарегистрировать вручную</button>}
+      {(!lookup || lookup.status === 'not_found') && !placed && <button onClick={event => openDrawer('manual', event.currentTarget)}>Зарегистрировать вручную</button>}
     </section>
       {!placed && <section className="card recommendation">
         <h2>Куда вложить отправление</h2>
@@ -358,7 +430,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
         </tr>) : <tr><td colSpan={5}>Операций пока нет</td></tr>}</tbody></table></div>
     </section>
 
-    {drawer === 'containers' && evaluation && shipment && <Drawer wide title="Выбрать ёмкость" close={closeDrawer}>
+    {drawer === 'containers' && evaluation && shipment && <Drawer wide title="Выбрать ёмкость" close={closeDrawer} returnFocusTo={() => drawerOriginRef.current ?? scanner.current}>
       <label className="form-field">Поиск по ШИ ёмкости<input value={filter} onChange={event => setFilter(event.target.value)} /></label>
       <label className="check"><input type="checkbox" checked={compatibleOnly} onChange={event => setCompatibleOnly(event.target.checked)} />Только совместимые ёмкости</label>
       <ContainerPicker candidates={evaluation.candidates.filter(item => item.spi.includes(filter.trim()) && (!compatibleOnly || item.compatible))}
@@ -367,13 +439,16 @@ export function Processing({ service, active = true }: { service: PostalViewServ
       <footer><button onClick={closeDrawer}>Отмена</button><button className="primary" disabled={!draftSpi} onClick={() => { setSelectedSpi(draftSpi); closeDrawer(); }}>Выбрать ёмкость</button></footer>
     </Drawer>}
     {drawer === 'create' && shipment && evaluation?.route &&
-      <Drawer title="Новая ёмкость" busy={busy} close={closeDrawer}>
+      <Drawer title="Новая ёмкость" busy={busy} close={closeDrawer} returnFocusTo={() => drawerOriginRef.current ?? scanner.current}>
         <p>После подтверждения создайте ёмкость и вложите отправление физически.</p>
-        <ContainerForm service={service} fixedRoute={evaluation.route} busy={busy} error={error}
+        <ContainerForm service={service} fixedRoute={evaluation.route} refresh={createRefresh} busy={busy} error={error}
           cancel={closeDrawer} submit={assign} label="Создать и подтвердить вложение" />
       </Drawer>}
-    {(drawer === 'edit' || drawer === 'manual') && <Drawer title={drawer === 'edit' ? 'Изменить реквизиты' : 'Ручная регистрация'} close={closeDrawer}>
-      <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }}
+    {(drawer === 'edit' || drawer === 'manual') && <Drawer key={drawer} title={drawer === 'edit' ? 'Изменить реквизиты' : 'Ручная регистрация'} busy={busy} close={closeDrawer}
+      returnFocusTo={() => drawerOriginRef.current ?? cardActionRef.current ?? scanner.current}>
+      <form ref={drawerFormRef} className="stack"
+        onInput={event => { event.currentTarget.dataset.unsaved = 'true'; }}
+        onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }}
         onInvalid={() => setError('Проверьте обязательные поля, целую массу и формат индекса.')} onSubmit={save}>
         {drawer === 'manual' && !manualCatalog && <p role={manualCatalogError ? 'alert' : 'status'}>{manualCatalogError ? manualCatalogError : 'Загрузка справочников…'}</p>}
         {drawer === 'manual' && manualCatalog && <>

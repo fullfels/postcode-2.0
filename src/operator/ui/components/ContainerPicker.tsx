@@ -17,7 +17,9 @@ export function ContainerPicker({ candidates, selected, select, weight, transfer
         <td className="mono">{item.spi}</td><td>{item.route.containerDirection} / {item.route.manifestDirection}</td>
         {transfer && <><td>{item.tare}</td><td>{grams(item.grossG)}</td></>}
         <td>{grams(item.grossG + weight)} / {grams(item.limitG)}</td>
-        {transfer && <td>{grams(item.limitG - item.grossG - weight)}</td>}
+        {transfer && <td>{item.limitG - item.grossG - weight < 0
+          ? `Превышение ${grams(item.grossG + weight - item.limitG)}`
+          : grams(item.limitG - item.grossG - weight)}</td>}
         <td>{item.reason ?? 'Совместима'}</td>
       </tr>)}</tbody>
     </table></div>

@@ -26,6 +26,9 @@ export function Dispatch({ service }: { service: PostalViewService }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const lock = useRef(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const transferButtonRef = useRef<HTMLButtonElement>(null);
+  const newDepartureButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     let active = true;
     void service.getDeparture().then(result => { if (active) setView(result); }, () => { if (active) setError('Не удалось загрузить вывоз.'); });
@@ -66,7 +69,7 @@ export function Dispatch({ service }: { service: PostalViewService }) {
   const completed = sent ? 5 : view.readyForTransfer ? 4 : view.readyForReconciliation ? 3 : hasPdfs ? 2 : hasClosed ? 1 : 0;
 
   return <div className="containers-page dispatch-page">
-    <div className="container-heading"><div><h1>Вывоз</h1><p>Сверка физических мест и передача исходящей почты водителю</p></div>
+    <div className="container-heading"><div><h1 ref={headingRef} tabIndex={-1}>Вывоз</h1><p>Сверка физических мест и передача исходящей почты водителю</p></div>
       <span className={'status ' + (sent || view.readyForTransfer ? '' : 'doc-warning')}>{sent ? 'Передано' : view.readyForTransfer ? 'Готов к вывозу' : 'Не готов к вывозу'}</span></div>
     <section className="card"><dl className="summary-fields">
       <div><dt>{sent ? 'Завершённый вывоз' : 'Текущий вывоз'}</dt><dd className="mono">{view.id}</dd></div>
@@ -108,7 +111,7 @@ export function Dispatch({ service }: { service: PostalViewService }) {
     {sent ? <section className="card dispatch-actions">
       <div><h2>Вывоз передан водителю</h2><p>{view.transferredAt && moscowTime(view.transferredAt)} · ОПС {view.office}</p>
         <p>Для просмотра ёмкостей и документов перейдите в <a className="context-link" href={'#archive/' + encodeURIComponent(view.id)}>Архив</a>.</p></div>
-      <button className="primary" disabled={busy} onClick={() => void run(() => service.createDeparture({ commandId: crypto.randomUUID(), departureId: view.id }))}>Начать новый вывоз</button>
+      <button ref={newDepartureButtonRef} className="primary" disabled={busy} onClick={() => void run(() => service.createDeparture({ commandId: crypto.randomUUID(), departureId: view.id }))}>Начать новый вывоз</button>
     </section> : <section className="card dispatch-actions">
       <form className="stack" onSubmit={event => {
         event.preventDefault();
@@ -122,14 +125,15 @@ export function Dispatch({ service }: { service: PostalViewService }) {
           <button disabled={busy || !checked || !view.readyForReconciliation || !count.trim()}>Подтвердить сверку</button>
         </>}
       </form>
-      <button className="primary" disabled={busy || !view.readyForTransfer} onClick={() => { setError(''); setConfirmation(true); }}>Подтвердить передачу</button>
+      <button ref={transferButtonRef} className="primary" disabled={busy || !view.readyForTransfer} onClick={() => { setError(''); setConfirmation(true); }}>Подтвердить передачу</button>
     </section>}
-    {confirmation && <Drawer modal title="Подтвердить передачу" close={() => setConfirmation(false)} busy={busy}>
+    {confirmation && <Drawer modal title="Подтвердить передачу" close={() => { setConfirmation(false); setError(''); }} busy={busy}
+      returnFocusTo={() => transferButtonRef.current?.isConnected ? transferButtonRef.current : newDepartureButtonRef.current ?? headingRef.current}>
       <div className="stack"><p>Физических мест: <b>{view.totalPlaces}</b> · сверка {view.reconciled ? 'подтверждена' : 'не подтверждена'}.</p>
         <ul>{view.documents.map(doc => <li key={doc.id} className="mono">{doc.number} · версия {doc.version}</li>)}</ul>
         <p className="notice warning">После передачи состав и версии документов будут зафиксированы. Отменить передачу нельзя.</p>
         {error && <p className="notice error" role="alert">{error}</p>}
-        <div className="actions"><button onClick={() => setConfirmation(false)} disabled={busy}>Отмена</button>
+        <div className="actions"><button onClick={() => { setConfirmation(false); setError(''); }} disabled={busy}>Отмена</button>
           <button className="primary" disabled={busy || !view.readyForTransfer} onClick={() => void run(() => service.transfer({ commandId: crypto.randomUUID(), token: view.token }))}>Передать водителю</button></div>
       </div>
     </Drawer>}
