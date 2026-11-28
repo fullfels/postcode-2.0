@@ -116,7 +116,7 @@ export type Assignment = { commandId: string; previewId: string } & (
 );
 
 export type ContainerError =
-  | 'stale_state' | 'already_assigned' | 'capacity_exceeded' | 'incompatible'
+  | 'catalog_unavailable' | 'stale_state' | 'already_assigned' | 'capacity_exceeded' | 'incompatible'
   | 'command_id_conflict' | 'invalid_fields' | 'closed' | 'departure_transferred'
   | 'empty_container' | 'container_not_empty' | 'measurement_out_of_range';
 
@@ -147,7 +147,7 @@ export interface PostalViewService extends DocumentOperations, DispatchOperation
   evaluate(shipment: Shipment, route?: Route): Promise<Evaluation>;
   saveManual(registration: ManualRegistration): Promise<Lookup>;
   assign(command: Assignment): Promise<AssignmentResult>;
-  getContainerCatalog(context?: Route): Promise<{ models: TareModel[]; routes: Route[]; contents: string[]; departure?: { id: string; revision: number }; departureTransferred?: boolean }>;
+  getContainerCatalog(context?: Route): Promise<{ models: TareModel[]; routes: Route[]; contents: string[]; departure?: { id: string; revision: number }; departureTransferred?: boolean; unavailable?: string }>;
   getManualCatalog(): Promise<import('../../contracts/types.ts').PostalCatalogs['manual']>;
   listContainers(): Promise<Container[]>;
   getContainer(spi: string): Promise<ContainerDetail | undefined>;

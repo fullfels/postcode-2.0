@@ -18,6 +18,7 @@ const decisions: Record<string, string> = {
   storage_unconfirmed: 'Срок хранения требует подтверждения',
   storage_conflict: 'Дата и признак истечения срока расходятся',
   manual_confirmed: 'Ручное основание допуска подтверждено',
+  catalog_unavailable: 'Правила активного вывоза недоступны. Восстановите каталог этой версии.',
   source_permission_denied: 'Источник не подтвердил разрешение',
   field_conflict: 'Выберите значение спорного поля',
   missing_required_fields: 'Заполните обязательные поля',
@@ -79,7 +80,7 @@ function App() {
   }
 
   function errorMessage(error: PostalServiceError) {
-    return error.code === 'not_eligible' ? decisions[error.eligibility.reasonCode] ?? error.eligibility.reasonCode : error.code;
+    return error.code === 'not_eligible' ? decisions[error.eligibility.reasonCode] ?? error.eligibility.reasonCode : decisions[error.code] ?? error.code;
   }
 
   async function run(operation: () => Promise<void>) {

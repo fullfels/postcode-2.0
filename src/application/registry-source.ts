@@ -59,24 +59,51 @@ function materialize(record: RegistryRecord, demo: DemoCatalog): Shipment | unde
 
 const issue = (field: ShipmentIssue['field'], messageCode: string): ShipmentIssue => ({ field, kind: 'missing', messageCode });
 
-export function createRegistrySource(registry: RegistryCatalog, demo: DemoCatalog) {
+export interface RegistrySource {
+  records: Map<string, RegistryRecord>;
+  current(spi: string): SourceLookup;
+  lookup(spi: string): SourceLookup;
+  forHistoricalDemo(demo: DemoCatalog): RegistrySource;
+}
+
+export function createRegistrySource(registry: RegistryCatalog, demo: DemoCatalog): RegistrySource {
   const records = new Map(registry.records.map(record => [record.spi, record]));
+  return sourceWithDemo(records, registry.source.version, demo);
+}
+
+function sourceWithDemo(
+  records: RegistrySource['records'], registryVersion: string, demo: DemoCatalog, historical = false,
+): RegistrySource {
   const fixtures = new Map<string, SourceLookup>();
   const unavailable = new Set<string>();
 
+  function unavailableFixture(spi: string, reason: string) {
+    if (!historical) throw new Error(reason + spi);
+    fixtures.set(spi, { kind: 'source_unavailable', spi, allowedAction: 'retry_lookup' });
+  }
+
   for (const [spi, scenario] of Object.entries(demo.scenarios)) {
     if (scenario.action === 'source_permission_conflict' || scenario.action === 'not_found') {
-      if (records.has(spi)) throw new Error('Демо-ШИ совпал с записью базы: ' + spi);
+      if (records.has(spi)) {
+        unavailableFixture(spi, 'Демо-ШИ совпал с записью базы: ');
+        continue;
+      }
       if (scenario.action === 'source_permission_conflict') {
         fixtures.set(spi, { kind: 'source_conflict', spi, fields: ['sourcePermission'], allowedAction: 'retry_lookup' });
       }
       continue;
     }
     if (!('postalIndex' in scenario)) throw new Error('Нет сценария сверки для ШИ ' + spi);
-    if (scenario.templateSpi && records.has(spi)) throw new Error('Синтетический ШИ совпал с записью базы: ' + spi);
+    if (scenario.templateSpi && records.has(spi)) {
+      unavailableFixture(spi, 'Синтетический ШИ совпал с записью базы: ');
+      continue;
+    }
     const record = records.get(scenario.templateSpi ?? spi);
     const base = record && materialize(record, demo);
-    if (!base || base.weightG <= 0) throw new Error('Неподдерживаемая контрольная запись ' + spi);
+    if (!base || base.weightG <= 0) {
+      unavailableFixture(spi, 'Неподдерживаемая контрольная запись ');
+      continue;
+    }
 
     const syntheticFields: Shipment['syntheticFields'] = scenario.templateSpi
       ? ['origin', 'office', 'sourcePermission', 'classification', 'kind', 'group', 'category', 'rank', 'transport', 'weightG', 'destination']
@@ -84,7 +111,7 @@ export function createRegistrySource(registry: RegistryCatalog, demo: DemoCatalo
     if (scenario.storage) syntheticFields.push('storage');
     const shipment: Shipment = {
       ...base, spi,
-      sourceRevision: scenario.templateSpi ? demo.version : registry.source.version + ':row-' + record.sourceRow + '+' + demo.version,
+      sourceRevision: scenario.templateSpi ? demo.version : registryVersion + ':row-' + record.sourceRow + '+' + demo.version,
       origin: scenario.origin ?? base.origin,
       weightG: scenario.weightG ?? base.weightG,
       sourcePermission: demo.defaults.sourcePermission,
@@ -113,7 +140,7 @@ export function createRegistrySource(registry: RegistryCatalog, demo: DemoCatalo
     const shipment = materialize(record, demo);
     if (!shipment) return { kind: 'source_unavailable', spi, allowedAction: 'retry_lookup' };
 
-    shipment.sourceRevision = registry.source.version + ':row-' + record.sourceRow;
+    shipment.sourceRevision = registryVersion + ':row-' + record.sourceRow;
     const issues = [
       issue('sourcePermission', 'missing_source_permission'), issue('classification', 'missing_classification'),
       issue('rank', 'missing_rank'), issue('destination', 'missing_destination'),
@@ -126,10 +153,11 @@ export function createRegistrySource(registry: RegistryCatalog, demo: DemoCatalo
   return {
     records,
     current,
+    forHistoricalDemo(demo) {
+      return sourceWithDemo(records, registryVersion, demo, true);
+    },
     lookup(spi: string): SourceLookup {
       return unavailable.delete(spi) ? { kind: 'source_unavailable', spi, allowedAction: 'retry_lookup' } : current(spi);
     },
   };
 }
-
-export type RegistrySource = ReturnType<typeof createRegistrySource>;

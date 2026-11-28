@@ -41,6 +41,10 @@ export function stale(entity: 'departure' | 'shipment' | 'preview' | 'container'
   return fail({ code: 'stale_state', entity, expectedVersionOrRevision: expected, actualVersionOrRevision: actual });
 }
 
+export function catalogUnavailable(departure: StoredDeparture) {
+  return fail({ code: 'catalog_unavailable', departureId: departure.id, catalogVersion: departure.catalogVersion });
+}
+
 export function transferred(departure: StoredDeparture) {
   return fail({
     code: 'departure_transferred', departureId: departure.id, transferredAt: departure.transferredAt ?? departure.date ?? '',

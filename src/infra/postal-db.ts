@@ -1,3 +1,5 @@
+import type { DemoCatalog } from '../application/registry-source.ts';
+import type { PlanCatalog, TareCatalog } from '../domain/catalog.ts';
 import type {
   ClosedContainerSnapshot, CommandReceipt, ContainerContents, ContainerView, DepartureSummary, DocumentRenderInput,
   DocumentSummary, ManualPermissionGrounds, Membership, PrintAttempt, Shipment, TransferSnapshot,
@@ -10,6 +12,13 @@ export interface StoredDeparture extends DepartureSummary {
   sequence: number;
   run?: number;
   reconciliation?: { revision: number; documentVersionIds: string[]; reconciledAt: string; countedPlaces?: number };
+}
+
+export interface StoredCatalog {
+  version: string;
+  plan: PlanCatalog;
+  tare: TareCatalog;
+  demo: DemoCatalog;
 }
 
 export interface StoredManual {
@@ -37,6 +46,7 @@ export interface StoredPrintAttempt extends PrintAttempt {
 
 interface Tables {
   departures: StoredDeparture;
+  catalogs: StoredCatalog;
   containers: ContainerView;
   memberships: StoredMembership;
   manual: StoredManual;
@@ -61,13 +71,14 @@ export type PostalRead = {
 };
 
 export type PostalWrite = PostalRead & {
+  has(table: Table, key: string): Promise<boolean>;
   put<K extends Table>(table: K, value: Tables[K]): Promise<void>;
   add<K extends Table>(table: K, value: Tables[K]): Promise<void>;
   remove(table: Table, key: string): Promise<void>;
 };
 
 const tableNames: Table[] = ['departures', 'containers', 'memberships', 'manual', 'receipts',
-  'active', 'closures', 'documents', 'pdfs', 'attempts', 'transfers'];
+  'active', 'closures', 'documents', 'pdfs', 'attempts', 'transfers', 'catalogs'];
 
 function result<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -77,7 +88,7 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 }
 
 export async function openPostalDatabase(name = 'outgoing-post-office') {
-  const request = indexedDB.open(name, 2);
+  const request = indexedDB.open(name, 3);
   request.onupgradeneeded = event => {
     const db = request.result;
     if (event.oldVersion < 1) {
@@ -87,12 +98,15 @@ export async function openPostalDatabase(name = 'outgoing-post-office') {
       db.createObjectStore('manual', { keyPath: 'spi' });
       db.createObjectStore('receipts', { keyPath: 'commandId' });
     }
-    db.createObjectStore('active', { keyPath: 'scope' });
-    db.createObjectStore('closures', { keyPath: 'snapshotId' });
-    db.createObjectStore('documents', { keyPath: 'id' }).createIndex('departureId', 'departureId');
-    db.createObjectStore('pdfs', { keyPath: 'documentId' });
-    db.createObjectStore('attempts', { keyPath: 'id' }).createIndex('departureId', 'departureId');
-    db.createObjectStore('transfers', { keyPath: 'departureId' });
+    if (event.oldVersion < 2) {
+      db.createObjectStore('active', { keyPath: 'scope' });
+      db.createObjectStore('closures', { keyPath: 'snapshotId' });
+      db.createObjectStore('documents', { keyPath: 'id' }).createIndex('departureId', 'departureId');
+      db.createObjectStore('pdfs', { keyPath: 'documentId' });
+      db.createObjectStore('attempts', { keyPath: 'id' }).createIndex('departureId', 'departureId');
+      db.createObjectStore('transfers', { keyPath: 'departureId' });
+    }
+    if (event.oldVersion < 3) db.createObjectStore('catalogs', { keyPath: 'version' });
   };
   const db = await result(request);
   db.onversionchange = () => db.close();
@@ -104,6 +118,9 @@ export async function openPostalDatabase(name = 'outgoing-post-office') {
       transaction.onabort = () => resolve(transaction.error ?? new DOMException('Транзакция IndexedDB отменена', 'AbortError'));
     });
     const access: PostalWrite = {
+      async has(table, key) {
+        return (await result(transaction.objectStore(table).getKey(key))) !== undefined;
+      },
       get<K extends Table>(table: K, key: string) {
         return result(transaction.objectStore(table).get(key)) as Promise<Tables[K] | undefined>;
       },

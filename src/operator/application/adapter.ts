@@ -37,6 +37,7 @@ const commandKey = <C extends { commandId: string }>(name: string, { commandId: 
 type NewTare = Extract<S.CapacityOption, { kind: 'new_tare' }>;
 const same = (a: U.Route, b: U.Route) => a.containerDirection === b.containerDirection && a.manifestDirection === b.manifestDirection;
 const errors = {
+  catalog_unavailable: 'catalog_unavailable',
   command_id_conflict: 'command_id_conflict', already_assigned: 'already_assigned', stale_state: 'stale_state',
   capacity_exceeded: 'capacity_exceeded', measurement_out_of_range: 'measurement_out_of_range',
   departure_transferred: 'departure_transferred', not_eligible: 'invalid_fields', incompatible_container: 'incompatible',
@@ -44,7 +45,11 @@ const errors = {
   count_mismatch: 'invalid_fields', document_not_found: 'invalid_fields', validation_error: 'invalid_fields',
 } satisfies Record<S.PostalServiceError['code'], U.ContainerError>;
 const docErrors = (error: S.PostalServiceError) => error.code === 'document_not_found' ? 'not_found' : error.code === 'stale_state' ? 'stale_state' : 'not_ready';
+const catalogUnavailable = (version?: string) =>
+  'Правила активного вывоза' + (version ? ' (' + version + ')' : '') +
+  ' недоступны. Восстановите каталог этой версии, чтобы продолжить обработку.';
 const eligibilityReasons = {
+  catalog_unavailable: catalogUnavailable(),
   source_permission_denied: 'Нет разрешения источника. Сверьте сведения с источником и повторите поиск.',
   source_permission_conflict: 'Источники расходятся в разрешении на отправку. Уточните разрешение у источника и повторите поиск.',
   storage_active: 'Срок хранения ещё не истёк. Вернитесь к отправлению после его окончания.',
@@ -199,6 +204,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
     }
     const result = await this.run('saveManual', payload, call => this.core.saveManual(call), intent);
     if (!result.ok) {
+      if (result.error.code === 'catalog_unavailable') throw new Error(catalogUnavailable(result.error.catalogVersion));
       if (result.error.code === 'already_assigned') return { status: 'already_assigned', containerSpi: result.error.containerSpi };
       if (result.error.code === 'not_eligible') {
         if (result.error.eligibility.kind === 'blocked') throw new Error(eligibilityReasons[result.error.eligibility.reasonCode]);
@@ -241,14 +247,16 @@ export class SharedPostalAdapter implements U.PostalViewService {
   }
 
   async getManualCatalog() {
-    return (await this.catalogs()).manual;
+    const catalog = await this.catalogs();
+    if (catalog.unavailable) throw new Error(catalogUnavailable(catalog.version));
+    return catalog.manual;
   }
 
   async getContainerCatalog(context?: U.Route): ReturnType<U.PostalViewService['getContainerCatalog']> {
     const [catalog, state] = await Promise.all([this.catalogs(), this.read()]);
     const latest = context && this.latest && same(context, this.latest.route) ? this.latest : undefined;
     const available = context ? catalog.tareModels.filter(model => latest?.tares.some(option => option.tareModel === model.tareModel)) : catalog.tareModels;
-    const departure = !context && state.departure?.status === 'active' && state.departure.id === catalog.departureId
+    const departure = !catalog.unavailable && !context && state.departure?.status === 'active' && state.departure.id === catalog.departureId
       ? { id: state.departure.id, revision: state.departure.revision } : undefined;
     const departureTransferred = !context && state.departure?.status === 'transferred';
     return {
@@ -260,6 +268,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
       })),
       routes: context ? [context] : catalog.directions,
       contents: latest ? [latest.group] : [...new Set(available.flatMap(model => model.contentsTypes.map(code => contents[code])))],
+      ...(catalog.unavailable ? { unavailable: catalogUnavailable(catalog.version) } : {}),
       ...(departure ? { departure } : {}),
       ...(departureTransferred ? { departureTransferred: true } : {}),
     };
@@ -372,9 +381,10 @@ export class SharedPostalAdapter implements U.PostalViewService {
   private async createPayload(
     command: Extract<U.ContainerCommand, { type: 'create' }>,
     currentDeparture: { id: string; revision: number },
-  ): Promise<S.CreateContainerCommand | undefined> {
+  ): Promise<S.CreateContainerCommand | 'catalog_unavailable' | undefined> {
     const { draft, commandId } = command;
     const catalog = await this.catalogs();
+    if (catalog.unavailable) return 'catalog_unavailable';
     const pair = catalog.directions.find(item => same(item, draft.route));
     const model = catalog.tareModels.find(item => item.tareModel === draft.tareModelId);
     const contentsType = model?.contentsTypes.find(code => contents[code] === draft.contents);
@@ -404,6 +414,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
       }]);
       const pending = this.uncertain.get(intent) as S.CreateContainerCommand | undefined;
       const payload = pending ?? await this.createPayload(command, currentDeparture);
+      if (payload === 'catalog_unavailable') return { status: payload };
       if (!payload) return { status: 'invalid_fields' };
       let result = await this.run('createContainer', payload, call => this.core.createContainer(call), intent);
       if (pending && result.ok && currentDeparture.revision !== pending.expectedDepartureRevision) {
@@ -412,6 +423,7 @@ export class SharedPostalAdapter implements U.PostalViewService {
         const state = await this.read().catch(() => undefined);
         if (state?.departure?.id === currentDeparture.id && !state.containers.some(item => item.spi === created)) {
           const fresh = await this.createPayload(command, currentDeparture);
+          if (fresh === 'catalog_unavailable') return { status: fresh };
           if (!fresh) return { status: 'invalid_fields' };
           result = await this.run('createContainer', fresh, call => this.core.createContainer(call), intent);
         }

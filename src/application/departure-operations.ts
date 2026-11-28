@@ -1,13 +1,13 @@
 import type { PostalService } from '../contracts/postal-service.ts';
 import type {
-  ClosedContainerSnapshot, DirectionPair, ContainerView, DocumentRenderInput, DocumentSummary, Membership,
+  ClosedContainerSnapshot, ContainerView, DocumentRenderInput, DocumentSummary, Membership,
   TransferBlockingReason, TransferSnapshot, WorkspaceState,
 } from '../contracts/types.ts';
 import { normalizeSpi, recommendCapacity, samePair } from '../domain/assignment.ts';
-import { allowedContents, tareRequirements, type TareCatalog } from '../domain/catalog.ts';
-import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredDocument, StoredMembership } from '../infra/postal-db.ts';
+import { allowedContents, officeDirections, tareRequirements } from '../domain/catalog.ts';
+import type { PostalDatabase, PostalRead, PostalWrite, StoredCatalog, StoredDeparture, StoredDocument, StoredMembership } from '../infra/postal-db.ts';
 import { createDocumentOperations } from './document-operations.ts';
-import { fail, invalid, ok, stale, summary, transferred, type CommandRunner } from './postal-commands.ts';
+import { catalogUnavailable, fail, invalid, ok, stale, summary, transferred, type CommandRunner } from './postal-commands.ts';
 
 export interface DepartureContext {
   db: PostalDatabase;
@@ -15,8 +15,7 @@ export interface DepartureContext {
   currentDeparture(tx: PostalRead): Promise<StoredDeparture>;
   scope: string;
   catalogVersion: string;
-  tare: TareCatalog;
-  directions: DirectionPair[];
+  rulesFor(tx: PostalRead, departure: StoredDeparture): Promise<StoredCatalog | undefined>;
   renderPdf: ((input: DocumentRenderInput) => Promise<Uint8Array>) | undefined;
 }
 
@@ -140,7 +139,7 @@ type Operations = Pick<PostalService, 'startDeparture' | 'createContainer' | 'up
   'recordPrintResult' | 'confirmReconciliation' | 'transfer' | 'searchArchive'>;
 
 export function createDepartureOperations(context: DepartureContext): Operations {
-  const { db, command, currentDeparture, scope, catalogVersion, tare } = context;
+  const { db, command, currentDeparture, scope, catalogVersion, rulesFor } = context;
 
   async function checkedContainer(tx: PostalRead, spi: string, revision: number) {
     const container = await tx.get('containers', spi);
@@ -150,9 +149,10 @@ export function createDepartureOperations(context: DepartureContext): Operations
     if (!owner) return invalid('departureId');
     if (owner.status === 'transferred') return transferred(owner);
     if (departure.id !== owner.id) return stale('departure', owner.id, departure.id);
-    if (owner.catalogVersion !== catalogVersion) return stale('departure', owner.catalogVersion, catalogVersion);
     if (container.revision !== revision) return stale('container', revision, container.revision);
-    return ok({ container, departure: owner });
+    const catalog = await rulesFor(tx, owner);
+    if (!catalog) return catalogUnavailable(owner);
+    return ok({ container, departure: owner, tare: catalog.tare });
   }
 
   async function checkedDeparture(tx: PostalRead, id: string, revision: number) {
@@ -161,7 +161,6 @@ export function createDepartureOperations(context: DepartureContext): Operations
     if (!requested) return invalid('departureId');
     if (active.id !== id) return stale('departure', id, active.id);
     if (requested.status === 'transferred') return transferred(requested);
-    if (active.catalogVersion !== catalogVersion) return stale('departure', active.catalogVersion, catalogVersion);
     if (active.revision !== revision) return stale('departure', revision, active.revision);
     return ok(active);
   }
@@ -172,7 +171,10 @@ export function createDepartureOperations(context: DepartureContext): Operations
       const checked = await checkedDeparture(tx, input.departureId, input.expectedDepartureRevision);
       if (!checked.ok) return checked;
       const departure = checked.data;
-      if (!input.pair || !context.directions.some(pair => samePair(pair, input.pair))) return invalid('pair');
+      const catalog = await rulesFor(tx, departure);
+      if (!catalog) return catalogUnavailable(departure);
+      const { plan, tare } = catalog;
+      if (!input.pair || !officeDirections(plan, departure.office).some(pair => samePair(pair, input.pair))) return invalid('pair');
       const { tareModel, containerType, contentsType } = input;
       const model = Object.hasOwn(tare.models, tareModel) ? tare.models[tareModel] : undefined;
       if (!model || model.containerType !== containerType || !allowedContents(tare, tareModel).includes(contentsType)) {
@@ -199,7 +201,7 @@ export function createDepartureOperations(context: DepartureContext): Operations
     updateContainerDetails: input => command('updateContainerDetails', input, async tx => {
       const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
       if (!checked.ok) return checked;
-      const { container, departure } = checked.data;
+      const { container, departure, tare } = checked.data;
       if (container.status !== 'open') return fail({ code: 'incompatible_container', containerSpi: container.spi, reasons: ['status'] });
       const { changes } = input;
       const keys = changes ? Object.keys(changes) : [];
@@ -279,7 +281,7 @@ export function createDepartureOperations(context: DepartureContext): Operations
       if (!source.ok) return source;
       const target = await checkedContainer(tx, input.targetContainerSpi, input.targetExpectedRevision);
       if (!target.ok) return target;
-      const { container: from, departure } = source.data;
+      const { container: from, departure, tare } = source.data;
       const { container: to } = target.data;
       const member = await tx.get('memberships', input.spi);
       if (!member || member.containerSpi !== from.spi || from.status !== 'open') return invalid('sourceContainerSpi', 'spi');
@@ -334,7 +336,7 @@ export function createDepartureOperations(context: DepartureContext): Operations
     closeContainer: input => command('closeContainer', input, async tx => {
       const checked = await checkedContainer(tx, input.containerSpi, input.expectedRevision);
       if (!checked.ok) return checked;
-      const { container, departure } = checked.data;
+      const { container, departure, tare } = checked.data;
       if (container.status !== 'open') return invalid('status');
       if (!container.itemCount) return fail({ code: 'container_empty', containerSpi: container.spi });
       const { contentsType, containerType, tareModel, tareNumber, sealNumber } = input.details;

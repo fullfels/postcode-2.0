@@ -18,7 +18,7 @@ export async function loadPostalWorkspace() {
   const database = await openPostalDatabase();
   try {
     let failNext = new URLSearchParams(window.location.search).get('pdf') === 'fail-once';
-    return createPostalWorkspace(registry, plan, tare, demo, database, async input => {
+    const workspace = createPostalWorkspace(registry, plan, tare, demo, database, async input => {
       if (failNext) {
         failNext = false;
         throw new Error('demo_pdf_failure');
@@ -26,6 +26,8 @@ export async function loadPostalWorkspace() {
       const { renderPdf } = await import('./render-pdf.ts');
       return renderPdf(input);
     });
+    await workspace.postal.initializeCatalog();
+    return workspace;
   } catch (error) {
     database.close();
     throw error;

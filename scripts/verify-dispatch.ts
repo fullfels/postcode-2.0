@@ -327,6 +327,12 @@ await new Promise<void>((resolve, reject) => {
 });
 const migratedDb = await openPostalDatabase(legacyName);
 const { postal: migrated } = createPostalWorkspace(registry, plan, tare, demo, migratedDb);
+await migrated.initializeCatalog();
+const legacyCatalog = await migrated.getCatalogs();
+assert.equal(legacyCatalog.version, [plan.source.version, tare.source.version, demo.version].join('+'));
+assert.equal(legacyCatalog.unavailable, undefined);
+assert.deepEqual(await migratedDb.read(tx => tx.get('catalogs', legacyCatalog.version)),
+  { version: legacyCatalog.version, plan, tare, demo });
 assert.deepEqual((await migrated.getWorkspaceState()).containers, [heavy]);
 assert.deepEqual((await migratedDb.read(tx => tx.get('receipts', 'legacy-receipt')))?.result, { existing: true });
 migratedDb.close();

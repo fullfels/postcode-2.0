@@ -1,6 +1,7 @@
 import type { ContainerError } from '../../contracts/PostalService';
 
 export const containerErrors: Record<ContainerError, string> = {
+  catalog_unavailable: 'Правила активного вывоза недоступны. Восстановите каталог этой версии, чтобы продолжить обработку.',
   stale_state: 'Данные изменились. Проверьте актуальное состояние и повторите действие.',
   already_assigned: 'Отправление уже вложено. Выполните повторный поиск.',
   capacity_exceeded: 'Превышен предел брутто. Выберите другую ёмкость.',

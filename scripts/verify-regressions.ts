@@ -1048,6 +1048,89 @@ results.push(await runCheck('10. New manifest, PDF generation and print attempts
   } finally { db.close(); }
 }));
 
+results.push(await runCheck('11. Stored departure uses its original plan, tare and demo after a real rule change', async () => {
+  const name = crypto.randomUUID();
+  let db = await openPostalDatabase(name);
+  try {
+    const original = createPostalWorkspace(registry, plan, tare, demo, db, stubPdf).postal;
+    const shipment = await found(original, demoSpi.returned);
+    const first = await original.evaluate({ shipment });
+    assert(first.routing.kind === 'single');
+    const model = first.capacityOptions.find(item => item.kind === 'new_tare' && item.tareModel === 'box_standard');
+    assert(model?.kind === 'new_tare');
+    const { container: box } = unwrap(await original.assign({
+      commandId: cmd(), previewId: first.previewId, shipment, pair: first.routing.pair,
+      target: { kind: 'new', tareModel: model.tareModel, containerType: model.containerType, contentsType: model.contentsType },
+    }));
+    const oldCatalog = await original.getCatalogs();
+    db.close();
+
+    const changedPlan: PlanCatalog = {
+      ...plan, source: { ...plan.source, version: 'checked-plan-v2' },
+      rules: plan.rules.map(rule => rule.containerDirection === '101761' ? { ...rule, containerDirection: '101799' } : rule),
+    };
+    const changedTare: TareCatalog = {
+      ...tare, source: { ...tare.source, version: 'checked-tare-v2' },
+      models: { ...tare.models, box_standard: { ...tare.models.box_standard, emptyTareG: 350, requiresTareNumber: true } },
+    };
+    const secondSpi = 'IN261116900006';
+    const thirdSpi = 'IN261116900010';
+    const changedDemo: DemoCatalog = {
+      ...demo, version: 'checked-demo-v2',
+      scenarios: { ...demo.scenarios,
+        [secondSpi]: { action: 'found', templateSpi: demoSpi.returned, postalIndex: '101760', weightG: 500 },
+        [thirdSpi]: { action: 'found', templateSpi: demoSpi.returned, postalIndex: '101760', weightG: 750 },
+      },
+    };
+    db = await openPostalDatabase(name);
+    const updated = createPostalWorkspace(registry, changedPlan, changedTare, changedDemo, db, stubPdf).postal;
+    await updated.initializeCatalog();
+    assert.deepEqual(await updated.getCatalogs(), oldCatalog);
+    const second = await found(updated, secondSpi);
+    assert.equal(second.sourceRevision, demo.version);
+    assert.equal(second.weightG, 100);
+    assert.equal((await updated.lookup(thirdSpi)).kind, 'not_found');
+    const preview = await updated.evaluate({ shipment: second });
+    assert(preview.routing.kind === 'single');
+    assert.equal(preview.routing.pair.containerDirection, '101761');
+    assert(preview.capacityOptions.some(item => item.kind === 'existing' && item.containerSpi === box.spi));
+    const assigned = unwrap(await updated.assign({
+      commandId: cmd(), previewId: preview.previewId, shipment: second, pair: preview.routing.pair,
+      target: { kind: 'existing', containerSpi: box.spi, expectedRevision: box.revision },
+    }));
+    assert.equal(assigned.membership.planVersion, plan.source.version);
+    assert.deepEqual(assigned.container.itemSpis, [shipment.spi, second.spi]);
+    assert.equal(assigned.container.calculatedGrossG, 169);
+    assert.equal(unwrap(await updated.updateContainerDetails({
+      commandId: cmd(), containerSpi: box.spi, expectedRevision: assigned.container.revision,
+      changes: { sealNumber: 'OLD-RULES' },
+    })).container.tareNumber, null);
+
+    const current = (await updated.getWorkspaceState()).containers.find(item => item.spi === box.spi);
+    assert(current);
+    const { closed, transferred } = await closeAndTransfer(updated, current);
+    assert.equal(closed.container.catalogVersion, oldCatalog.version);
+    assert.deepEqual(closed.container.itemSpis, [shipment.spi, second.spi]);
+    assert.equal(transferred.departure.status, 'transferred');
+    unwrap(await updated.startDeparture({ commandId: cmd() }));
+
+    const nextCatalog = await updated.getCatalogs();
+    assert.equal(nextCatalog.version, 'checked-plan-v2+checked-tare-v2+checked-demo-v2');
+    assert.notEqual(nextCatalog.departureId, oldCatalog.departureId);
+    const third = await found(updated, thirdSpi);
+    assert.equal(third.sourceRevision, changedDemo.version);
+    const fresh = await updated.evaluate({ shipment: third });
+    assert(fresh.routing.kind === 'single');
+    assert.equal(fresh.routing.pair.containerDirection, '101799');
+    assert(fresh.capacityOptions.some(item => item.kind === 'new_tare' && item.tareModel === 'box_standard' && item.emptyTareG === 350));
+    assert.equal(nextCatalog.tareModels.find(item => item.tareModel === 'box_standard')?.requiresTareNumber, true);
+    const archived = await updated.searchArchive({ itemSpi: shipment.spi });
+    assert.deepEqual(archived.entries[0]?.containers[0]?.itemSpis, [shipment.spi, second.spi]);
+  } finally {
+    db.close();
+  }
+}));
+
 if (!results.every(Boolean)) {
   process.exitCode = 1;
 } else {

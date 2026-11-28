@@ -6,11 +6,11 @@ import type {
 } from '../contracts/types.ts';
 import { allowsGroup, checkEligibility, normalizeSpi, recommendCapacity, samePair, validDate, validSpi } from '../domain/assignment.ts';
 import { allowedContents, findDomesticRoutes, manualCatalog, officeDirections, tareRequirements, type PlanCatalog, type TareCatalog } from '../domain/catalog.ts';
-import type { PostalDatabase, PostalRead, PostalWrite, StoredDeparture, StoredManual } from '../infra/postal-db.ts';
+import type { PostalDatabase, PostalRead, PostalWrite, StoredCatalog, StoredDeparture, StoredManual } from '../infra/postal-db.ts';
 import { isCategory, isShipmentKind, isTransport, type DemoCatalog, type RegistrySource } from './registry-source.ts';
 
 import { createDepartureOperations, invalidateManifest, missingNumberFields, nextNumber, validNumbers, workspaceState } from './departure-operations.ts';
-import { fail, fingerprint, invalid, ok, readReceipt, stale, summary, transferred, type Command } from './postal-commands.ts';
+import { catalogUnavailable, fail, fingerprint, invalid, ok, readReceipt, stale, summary, transferred, type Command } from './postal-commands.ts';
 
 const immutableFields = [
   'origin', 'office', 'classification', 'kind', 'group', 'category', 'rank', 'transport', 'storage',
@@ -19,23 +19,56 @@ const immutableFields = [
 export function createPostalService(
   db: PostalDatabase, source: RegistrySource, plan: PlanCatalog, tare: TareCatalog, demo: DemoCatalog,
   renderPdf?: (input: DocumentRenderInput) => Promise<Uint8Array>,
-): PostalService {
+): PostalService & { initializeCatalog(): Promise<void> } {
   if (!validDate(demo.asOfDate)) throw new Error('Неверная дата сверки демонабора');
   const asOfDate = demo.asOfDate;
   const catalogVersion = [plan.source.version, tare.source.version, demo.version].join('+');
-  const directions = officeDirections(plan, demo.office);
-  const catalog: Omit<PostalCatalogs, 'departureId'> = {
-    version: catalogVersion, directions, manual: manualCatalog,
-    tareModels: (Object.keys(tare.models) as TareModel[]).map(tareModel => ({
-      tareModel, containerType: tare.models[tareModel].containerType,
-      emptyTareG: tare.models[tareModel].emptyTareG, maxGrossG: tare.models[tareModel].maxGrossG,
-      contentsTypes: allowedContents(tare, tareModel), ...tareRequirements(tare, tareModel),
-    })),
-    ranks: [{ code: 'none', label: 'Без разряда' }, { code: 'government', label: 'Правительственное' },
-      { code: 'military', label: 'Воинское' }, { code: 'service', label: 'Служебное' }, { code: 'judicial', label: 'Судебное' }],
-    transport: [{ code: 'ground', label: 'Наземный' }, { code: 'air', label: 'Воздушный' },
-      { code: 'combined', label: 'Комбинированный' }],
-  };
+  const shipped: StoredCatalog = { version: catalogVersion, plan, tare, demo };
+  const storedCatalogs = new Map<string, StoredCatalog>();
+  const historicalSources = new Map<string, RegistrySource>();
+
+  function sourceFor(catalog: StoredCatalog) {
+    if (catalog.demo.version === demo.version) return source;
+    let historical = historicalSources.get(catalog.demo.version);
+    if (!historical) {
+      historical = source.forHistoricalDemo(catalog.demo);
+      historicalSources.set(catalog.demo.version, historical);
+    }
+    return historical;
+  }
+
+  async function rulesFor(tx: PostalRead, departure: StoredDeparture) {
+    const version = departure.catalogVersion;
+    const cached = storedCatalogs.get(version);
+    if (cached) return cached;
+    const stored = await tx.get('catalogs', version);
+    if (stored) storedCatalogs.set(version, stored);
+    return stored ?? (version === catalogVersion ? shipped : undefined);
+  }
+
+  async function pinShippedCatalog(tx: PostalWrite) {
+    if (!(await tx.has('catalogs', catalogVersion))) await tx.add('catalogs', shipped);
+  }
+
+  function projectCatalog(departure: StoredDeparture, catalog?: StoredCatalog): PostalCatalogs {
+    const tare = catalog?.tare;
+    return {
+      version: departure.catalogVersion, departureId: departure.id,
+      ...(!catalog ? { unavailable: true as const } : {}),
+      directions: catalog ? officeDirections(catalog.plan, departure.office) : [],
+      manual: manualCatalog,
+      tareModels: tare ? (Object.keys(tare.models) as TareModel[]).map(tareModel => ({
+        tareModel, containerType: tare.models[tareModel].containerType,
+        emptyTareG: tare.models[tareModel].emptyTareG, maxGrossG: tare.models[tareModel].maxGrossG,
+        contentsTypes: allowedContents(tare, tareModel), ...tareRequirements(tare, tareModel),
+      })) : [],
+      ranks: [{ code: 'none', label: 'Без разряда' }, { code: 'government', label: 'Правительственное' },
+        { code: 'military', label: 'Воинское' }, { code: 'service', label: 'Служебное' }, { code: 'judicial', label: 'Судебное' }],
+      transport: [{ code: 'ground', label: 'Наземный' }, { code: 'air', label: 'Воздушный' },
+        { code: 'combined', label: 'Комбинированный' }],
+    };
+  }
+
   const scope = 'departure-' + demo.office + '-' + asOfDate;
   const currentDeparture = async (tx: PostalRead): Promise<StoredDeparture> => {
     const active = await tx.get('active', scope);
@@ -48,22 +81,22 @@ export function createPostalService(
 
   function blocked(
     reasonCode: Extract<EligibilityResult, { kind: 'blocked' }>['reasonCode'],
-    blockingFields: ShipmentField[],
+    blockingFields: ShipmentField[], asOfDate: string,
   ): EligibilityResult {
     return { kind: 'blocked', reasonCode, blockingFields, asOfDate };
   }
 
-  async function reconcile(tx: PostalRead, draft: Shipment) {
+  async function reconcile(tx: PostalRead, draft: Shipment, source: RegistrySource, asOfDate: string) {
     const manual = await tx.get('manual', draft.spi);
     const entry = source.current(draft.spi);
 
     if (entry.kind === 'source_conflict' && entry.allowedAction === 'retry_lookup') {
-      return { eligibility: blocked('source_permission_conflict', entry.fields) };
+      return { eligibility: blocked('source_permission_conflict', entry.fields, asOfDate) };
     }
     const base = entry.kind === 'found' || entry.kind === 'source_conflict'
       ? entry.shipment
       : entry.kind === 'not_found' ? manual?.shipment : undefined;
-    if (!base) return { eligibility: blocked('source_permission_denied', ['sourcePermission']) };
+    if (!base) return { eligibility: blocked('source_permission_denied', ['sourcePermission'], asOfDate) };
 
     const shipment: Shipment = { ...base, destination: draft.destination, weightG: draft.weightG };
     const conflicts = entry.kind === 'source_conflict' ? entry.conflicts.filter(conflict =>
@@ -72,19 +105,21 @@ export function createPostalService(
     if (eligibility.kind === 'eligible') {
       const changed = immutableFields.filter(field => fingerprint(base[field]) !== fingerprint(draft[field]));
       if (base.sourcePermission !== draft.sourcePermission) {
-        eligibility = blocked('source_permission_denied', ['sourcePermission']);
+        eligibility = blocked('source_permission_denied', ['sourcePermission'], asOfDate);
       } else if (changed.length) {
-        eligibility = blocked('field_conflict', changed);
+        eligibility = blocked('field_conflict', changed, asOfDate);
       } else if (base.sourceRevision !== draft.sourceRevision || base.source !== draft.source || base.recordVersion !== draft.recordVersion) {
-        eligibility = blocked('missing_required_fields', ['sourcePermission']);
+        eligibility = blocked('missing_required_fields', ['sourcePermission'], asOfDate);
       }
     }
     return { base, shipment, eligibility };
   }
 
-  async function evaluate(tx: PostalRead, departure: StoredDeparture, input: EvaluateInput) {
+  async function evaluate(tx: PostalRead, departure: StoredDeparture, input: EvaluateInput, catalog: StoredCatalog) {
+    const { plan, tare } = catalog;
+    const asOfDate = departure.date;
     const { shipment: draft, selectedPair } = input;
-    const reconciled = await reconcile(tx, draft);
+    const reconciled = await reconcile(tx, draft, sourceFor(catalog), asOfDate);
     const { eligibility, shipment } = reconciled;
     const pairs = eligibility.kind === 'eligible' && shipment ? findDomesticRoutes(plan, shipment) : [];
     const pair = selectedPair ? pairs.find(item => samePair(item, selectedPair)) : pairs.length === 1 ? pairs[0] : undefined;
@@ -93,12 +128,12 @@ export function createPostalService(
       : pairs[0] ? { kind: 'single', pair: pairs[0] }
         : { kind: 'none', checkFields: ['destination', 'classification'],
           reasonCode: shipment?.classification === 'international' ? 'unclear_international_rule' : 'no_plan_match' };
-    const capacities = pair && shipment && departure.status === 'active' && departure.catalogVersion === catalogVersion
+    const capacities = pair && shipment && departure.status === 'active'
       ? recommendCapacity(shipment, pair, tare, departure.id, await tx.containers(departure.id))
       : { capacityOptions: [], rejectedCapacities: [] };
     const preview: EvaluateResult = {
       spi: draft.spi, eligibility, routing, ...capacities,
-      previewId: fingerprint([shipment ?? draft.spi, pair, departure.id, catalogVersion, asOfDate]),
+      previewId: fingerprint([shipment ?? draft.spi, pair, departure.id, departure.catalogVersion, asOfDate]),
     };
     return { preview, pair, ...reconciled };
   }
@@ -110,7 +145,10 @@ export function createPostalService(
       const receipt = await readReceipt<T>(tx, input.commandId, key);
       if (receipt) return receipt;
       const outcome = await operation(tx);
-      if (outcome.ok) await tx.add('receipts', { commandId: input.commandId, fingerprint: key, result: outcome.data });
+      if (outcome.ok) {
+        await pinShippedCatalog(tx);
+        await tx.add('receipts', { commandId: input.commandId, fingerprint: key, result: outcome.data });
+      }
       return outcome;
     });
   }
@@ -126,14 +164,19 @@ export function createPostalService(
     if (membership) {
       return fail({ code: 'already_assigned', spi, containerSpi: membership.containerSpi, departureId: membership.departureId });
     }
-    const entry = source.current(spi);
+    const departure = await currentDeparture(tx);
+    const catalog = await rulesFor(tx, departure);
+    if (!catalog) return catalogUnavailable(departure);
+    const { tare } = catalog;
+    const asOfDate = departure.date;
+    const entry = sourceFor(catalog).current(spi);
     if (entry.kind === 'source_conflict' && entry.allowedAction === 'retry_lookup') {
-      return fail({ code: 'not_eligible', spi, eligibility: blocked('source_permission_conflict', entry.fields) });
+      return fail({ code: 'not_eligible', spi, eligibility: blocked('source_permission_conflict', entry.fields, asOfDate) });
     }
     if (entry.kind !== 'not_found' || await tx.get('manual', spi)) return invalid('spi');
 
     const draft = input.shipment;
-    if (draft.office !== demo.office || !['domestic', 'international'].includes(draft.classification) ||
+    if (draft.office !== departure.office || !['domestic', 'international'].includes(draft.classification) ||
         !['accepted', 'return', 'redirect'].includes(draft.origin) ||
         !['none', 'government', 'military', 'service', 'judicial'].includes(draft.rank) ||
         !isCategory(draft.category) || !isTransport(draft.transport) ||
@@ -145,7 +188,7 @@ export function createPostalService(
     }
 
     const shipment: Shipment = {
-      spi, origin: draft.origin, office: demo.office, classification: draft.classification,
+      spi, origin: draft.origin, office: departure.office, classification: draft.classification,
       kind: draft.kind, group: draft.group, category: draft.category, rank: draft.rank, transport: draft.transport,
       weightG: draft.weightG, destination: draft.destination,
       source: 'manual_entry', sourcePermission: 'allowed', sourceRevision: 'manual-v1:' + spi, recordVersion: 1,
@@ -171,8 +214,10 @@ export function createPostalService(
     }
     const departure = await currentDeparture(tx);
     if (departure.status !== 'active') return transferred(departure);
-    if (departure.catalogVersion !== catalogVersion) return stale('departure', catalogVersion, departure.catalogVersion);
-    const { preview, pair, base, shipment } = await evaluate(tx, departure, { shipment: draft, selectedPair: input.pair });
+    const catalog = await rulesFor(tx, departure);
+    if (!catalog) return catalogUnavailable(departure);
+    const { plan, tare } = catalog;
+    const { preview, pair, base, shipment } = await evaluate(tx, departure, { shipment: draft, selectedPair: input.pair }, catalog);
 
     if (base && base.sourceRevision !== draft.sourceRevision) return stale('shipment', draft.sourceRevision, base.sourceRevision);
     if (base && base.recordVersion !== draft.recordVersion) return stale('shipment', draft.recordVersion ?? 0, base.recordVersion ?? 0);
@@ -220,7 +265,7 @@ export function createPostalService(
       const spi = nextNumber(departure);
       if (!spi) return invalid('containerSpi');
       container = {
-        spi, office: demo.office, departureId: departure.id, status: 'open', revision: 0,
+        spi, office: departure.office, departureId: departure.id, status: 'open', revision: 0,
         containerDirection: pair.containerDirection, manifestDirection: pair.manifestDirection,
         contentsType: option.contentsType, containerType: option.containerType, tareModel: option.tareModel,
         emptyTareG: option.emptyTareG, maxGrossG: option.maxGrossG, calculatedGrossG: option.emptyTareG,
@@ -250,10 +295,14 @@ export function createPostalService(
     return ok({ membership, container, departure: summary(departure) });
   }
 
-  const lifecycle = createDepartureOperations({ db, command, currentDeparture, scope, catalogVersion, tare, renderPdf, directions });
+  const lifecycle = createDepartureOperations({ db, command, currentDeparture, scope, catalogVersion, rulesFor, renderPdf });
   return {
     ...lifecycle,
-    getCatalogs: () => db.read(async tx => structuredClone({ ...catalog, departureId: (await currentDeparture(tx)).id })),
+    initializeCatalog: () => db.write(pinShippedCatalog),
+    getCatalogs: () => db.read(async tx => {
+      const departure = await currentDeparture(tx);
+      return structuredClone(projectCatalog(departure, await rulesFor(tx, departure)));
+    }),
     getWorkspaceState: () => db.read(async tx => workspaceState(tx, await currentDeparture(tx))),
     async lookup(rawSpi) {
       const spi = normalizeSpi(rawSpi);
@@ -261,13 +310,25 @@ export function createPostalService(
       return db.read(async tx => {
         const membership = await tx.get('memberships', spi);
         if (membership) return { kind: 'already_assigned', spi, containerSpi: membership.containerSpi, departureId: membership.departureId };
-        const entry = source.lookup(spi);
+        const catalog = await rulesFor(tx, await currentDeparture(tx));
+        const entry = (catalog ? sourceFor(catalog) : source).lookup(spi);
         if (entry.kind !== 'not_found') return structuredClone(entry);
         const manual = await tx.get('manual', spi);
         return manual ? { kind: 'found', shipment: manual.shipment, issues: [] } : entry;
       });
     },
-    evaluate: input => db.read(async tx => (await evaluate(tx, await currentDeparture(tx), input)).preview),
+    evaluate: input => db.read(async tx => {
+      const departure = await currentDeparture(tx);
+      const catalog = await rulesFor(tx, departure);
+      if (catalog) return (await evaluate(tx, departure, input, catalog)).preview;
+      return {
+        spi: input.shipment.spi,
+        eligibility: blocked('catalog_unavailable', [], departure.date),
+        routing: { kind: 'none', checkFields: [] },
+        capacityOptions: [], rejectedCapacities: [],
+        previewId: fingerprint([input.shipment.spi, departure.id, departure.catalogVersion, 'catalog_unavailable']),
+      };
+    }),
     saveManual: input => command('saveManual', input, tx => saveManual(tx, input)),
     assign: input => command('assign', input, tx => assign(tx, input)),
   };

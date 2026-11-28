@@ -33,7 +33,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [manualCatalog, setManualCatalog] = useState<Awaited<ReturnType<PostalViewService['getManualCatalog']>>>();
-  const [manualCatalogError, setManualCatalogError] = useState(false);
+  const [manualCatalogError, setManualCatalogError] = useState('');
   const [drawer, setDrawer] = useState<'containers' | 'edit' | 'manual' | 'create' | 'camera'>();
   const [filter, setFilter] = useState('');
   const [compatibleOnly, setCompatibleOnly] = useState(true);
@@ -133,9 +133,11 @@ export function Processing({ service, active = true }: { service: PostalViewServ
     if (drawer !== 'manual') return;
     let active = true;
     setManualCatalog(undefined);
-    setManualCatalogError(false);
+    setManualCatalogError('');
     const request = service.getManualCatalog();
-    void request.then(value => { if (active) setManualCatalog(value); }, () => { if (active) setManualCatalogError(true); });
+    void request.then(value => { if (active) setManualCatalog(value); }, error => {
+      if (active) setManualCatalogError(error instanceof Error ? error.message : 'Не удалось загрузить справочник ручного ввода.');
+    });
     return () => { active = false; };
   }, [drawer, service]);
 
@@ -339,7 +341,7 @@ export function Processing({ service, active = true }: { service: PostalViewServ
     {(drawer === 'edit' || drawer === 'manual') && <Drawer title={drawer === 'edit' ? 'Изменить реквизиты' : 'Ручная регистрация'} close={closeDrawer}>
       <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }}
         onInvalid={() => setError('Проверьте обязательные поля, целую массу и формат индекса.')} onSubmit={save}>
-        {drawer === 'manual' && !manualCatalog && <p role={manualCatalogError ? 'alert' : 'status'}>{manualCatalogError ? 'Не удалось загрузить справочники.' : 'Загрузка справочников…'}</p>}
+        {drawer === 'manual' && !manualCatalog && <p role={manualCatalogError ? 'alert' : 'status'}>{manualCatalogError ? manualCatalogError : 'Загрузка справочников…'}</p>}
         {drawer === 'manual' && manualCatalog && <>
           <label className="form-field">ШИ отправления<input name="spi" required defaultValue={lookup?.status === 'not_found' ? lookup.spi : raw.trim().toUpperCase()} pattern="\s*([Ii][Nn][0-9]{12}|[A-Za-z]{2}[0-9]{10}[A-Za-z]{2})\s*" /></label>
           <ManualSelect options={manualCatalog.origin} name="origin" label="Происхождение" initial="return" />

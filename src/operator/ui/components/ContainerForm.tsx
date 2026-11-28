@@ -28,6 +28,7 @@ export function ContainerForm({ service, fixedRoute, fixedContents, submit, canc
   const models = catalog?.models.filter(model => model.tare === tare) ?? [];
   const model = models.find(item => item.id === modelId);
   if (!catalog) return <p role={catalogError ? 'alert' : 'status'}>{catalogError ? 'Не удалось загрузить справочник. Откройте форму повторно.' : 'Загрузка справочника…'}</p>;
+  if (catalog.unavailable) return <p className="notice warning" role="alert">{catalog.unavailable}</p>;
   const transferred = !fixedRoute && (catalog.departureTransferred || !catalog.departure);
 
   return <form className="stack" onChange={event => { event.currentTarget.dataset.unsaved = 'true'; }} onSubmit={event => {

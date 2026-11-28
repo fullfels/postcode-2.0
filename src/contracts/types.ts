@@ -222,6 +222,7 @@ export type EligibilityResult =
   | {
       kind: 'blocked';
       reasonCode:
+        | 'catalog_unavailable'
         | 'source_permission_denied'
         | 'source_permission_conflict'
         | 'storage_active'
@@ -614,6 +615,7 @@ export interface CatalogValue<T extends string = string> { code: T; label: strin
 
 export interface PostalCatalogs {
   version: string;
+  unavailable?: true;
   departureId: string | null;
   directions: DirectionPair[];
   tareModels: {
@@ -733,6 +735,7 @@ export interface CommandReceipt<TResult = unknown> {
 
 /** Типизированные ошибки команд PostalService с контекстом для UI (§3–4). */
 export type PostalServiceError =
+  | { code: 'catalog_unavailable'; departureId: string; catalogVersion: string }
   | { code: 'count_mismatch'; expectedPlaces: number; countedPlaces: number }
   | {
       code: 'command_id_conflict';
