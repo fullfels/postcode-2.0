@@ -328,6 +328,46 @@ try {
       await page.waitForFunction(() => window.location.hash.includes('q=01.12.2026'));
       await page.getByText('Поиск в архиве…').waitFor({ state: 'hidden' });
       await see(page, 'Показано: 0');
+
+      // Enter the next date before the first hashchange can reach the app.
+      // Both actions run in one browser task to reproduce the original timing.
+      await hash(page, '#archive');
+      await see(page, 'Показано: 1');
+      await page.evaluate(() => {
+        const form = document.querySelector('.archive-filters');
+        const search = form.elements.namedItem('q');
+        const submissions = [];
+        window.archiveSubmissions = submissions;
+        document.addEventListener('submit', event => {
+          if (event.target.matches('.archive-filters')) submissions.push(new FormData(event.target).get('q'));
+        }, true);
+        function edit(value) {
+          search.value = value;
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        edit('02.12.2026');
+        form.querySelector('button').click();
+        edit('01.12.2026');
+      });
+
+      const search = page.getByLabel('Поиск', { exact: true });
+      await page.locator('.archive-tabs a[href$="q=02.12.2026"]').first().waitFor();
+      await button(page, 'Найти').click();
+      assert.deepEqual(await page.evaluate(() => window.archiveSubmissions), ['02.12.2026', '01.12.2026']);
+      await page.waitForFunction(() => window.location.hash.includes('q=01.12.2026'));
+      await see(page, 'Показано: 0');
+      assert.equal(await search.inputValue(), '01.12.2026');
+      console.log('PASS Archive race: submitted 02.12.2026 then 01.12.2026; final result 0');
+
+      await search.fill('02.12.2026');
+      await search.press('Enter');
+      await page.waitForFunction(() => window.location.hash.includes('q=02.12.2026'));
+      await see(page, 'Показано: 1');
+      await see(page.locator('.archive-page tbody'), /02\.12\.2026/);
+
+      await page.goBack();
+      await see(page, 'Показано: 0');
+      assert.equal(await search.inputValue(), '01.12.2026');
       assert.deepEqual(errors, []);
       console.log('PASS UI-3: Manual draft guard, specific save errors, focus restoration & Moscow date archive search');
     } finally {

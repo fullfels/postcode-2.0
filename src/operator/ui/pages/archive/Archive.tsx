@@ -21,13 +21,57 @@ const printable = (version: DocumentVersion) => version.generation === 'generate
 export function Archive({ service, id, versionId, params }: { service: PostalViewService; id?: string | undefined; versionId?: string | undefined; params: string }) {
   if (id && versionId) return <Documents key={id + versionId} service={service} archiveId={id} archiveVersion={versionId} archiveParams={params} />;
   if (id) return <ArchiveCard key={id} service={service} id={id} back={new URLSearchParams(params).get('back') ?? ''} />;
-  return <ArchiveSearch key={params} service={service} params={params} />;
+  return <ArchiveSearch service={service} params={params} />;
 }
 
 function ArchiveSearch({ service, params }: { service: PostalViewService; params: string }) {
-  const focusRevision = useWorkspaceFocus(service);
   const options = new URLSearchParams(params);
   const tab: Tab = options.get('tab') === 'containers' ? 'containers' : options.get('tab') === 'documents' ? 'documents' : 'departures';
+  const [formRoute, setFormRoute] = useState({ params, submittedParams: params, revision: 0 });
+  if (formRoute.params !== params) {
+    // Keep edits made while the form's own navigation was pending.
+    // Links and browser history load the filters from their destination.
+    setFormRoute({
+      params,
+      submittedParams: params,
+      revision: formRoute.revision + Number(params !== formRoute.submittedParams),
+    });
+  }
+
+  function tabLink(next: Tab) {
+    const updated = new URLSearchParams(params);
+    updated.set('tab', next);
+    return '#archive?' + updated;
+  }
+
+  return <div className="containers-page archive-page">
+    <div><h1>Архив</h1><p>Поиск завершённых вывозов, ёмкостей и документов</p></div>
+    <nav className="archive-tabs" aria-label="Раздел архива">{tabs.map(([id, title]) =>
+      <a className="context-link" href={tabLink(id)} aria-current={tab === id ? 'page' : undefined} key={id}>{title}</a>)}</nav>
+    <form key={formRoute.revision} className="card archive-filters" onSubmit={event => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      const filtered = new URLSearchParams({ tab });
+      for (const [name, value] of data) if (String(value).trim()) filtered.set(name, String(value).trim());
+      const submittedParams = filtered.toString();
+      setFormRoute({ ...formRoute, submittedParams });
+      window.location.hash = '#archive?' + submittedParams;
+    }}>
+      <label className="form-field">Ключ поиска<select name="field" defaultValue={options.get('field') ?? 'all'}>{fields.map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></label>
+      <label className="form-field archive-query">Поиск<input name="q" placeholder="ШИ, номер документа или вывоза" defaultValue={options.get('q') ?? ''} /></label>
+      <label className="form-field">Плановая дата от<input type="date" name="from" defaultValue={options.get('from') ?? ''} /></label>
+      <label className="form-field">Плановая дата до<input type="date" name="to" defaultValue={options.get('to') ?? ''} /></label>
+      <label className="form-field">Направление<input name="direction" inputMode="numeric" placeholder="Все направления" defaultValue={options.get('direction') ?? ''} /></label>
+      <div className="actions"><a className="control-link" href={'#archive?tab=' + tab}>Сбросить</a><button className="primary">Найти</button></div>
+    </form>
+    <ArchiveResultList key={params} service={service} params={params} tab={tab} />
+    <p className="notice doc-info">Поиск работает по ШИ, номерам документов, направлению, отправлениям, таре и пломбе. Диапазон относится к плановой дате вывоза. Время передачи показано по Москве.</p>
+  </div>;
+}
+
+function ArchiveResultList({ service, params, tab }: { service: PostalViewService; params: string; tab: Tab }) {
+  const focusRevision = useWorkspaceFocus(service);
+  const options = new URLSearchParams(params);
   const [data, setData] = useState<ArchiveResults>();
   const [error, setError] = useState('');
   useEffect(() => {
@@ -40,35 +84,11 @@ function ArchiveSearch({ service, params }: { service: PostalViewService; params
     return () => { active = false; };
   }, [params, service, focusRevision]);
 
-  function tabLink(next: Tab) {
-    const updated = new URLSearchParams(params);
-    updated.set('tab', next);
-    return '#archive?' + updated;
-  }
-
   const headings = tab === 'departures' ? ['Вывоз', 'Плановая дата', 'Дата передачи', 'ОПС', 'Мест', 'Накладная', 'Статус', 'Действия'] :
     tab === 'containers' ? ['ШИ ёмкости', 'Направления', 'Вид тары', 'Брутто', 'Вывоз', 'Действия'] :
       ['Документ', 'Номер / версия', 'Дата передачи', 'Актуальность', 'Печать', 'Действия'];
   const count = data?.[tab].length;
-  return <div className="containers-page archive-page">
-    <div><h1>Архив</h1><p>Поиск завершённых вывозов, ёмкостей и документов</p></div>
-    <nav className="archive-tabs" aria-label="Раздел архива">{tabs.map(([id, title]) =>
-      <a className="context-link" href={tabLink(id)} aria-current={tab === id ? 'page' : undefined} key={id}>{title}</a>)}</nav>
-    <form className="card archive-filters" onSubmit={event => {
-      event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      const filtered = new URLSearchParams({ tab });
-      for (const [name, value] of data) if (String(value).trim()) filtered.set(name, String(value).trim());
-      window.location.hash = '#archive?' + filtered;
-    }}>
-      <label className="form-field">Ключ поиска<select name="field" defaultValue={options.get('field') ?? 'all'}>{fields.map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></label>
-      <label className="form-field archive-query">Поиск<input name="q" placeholder="ШИ, номер документа или вывоза" defaultValue={options.get('q') ?? ''} /></label>
-      <label className="form-field">Плановая дата от<input type="date" name="from" defaultValue={options.get('from') ?? ''} /></label>
-      <label className="form-field">Плановая дата до<input type="date" name="to" defaultValue={options.get('to') ?? ''} /></label>
-      <label className="form-field">Направление<input name="direction" inputMode="numeric" placeholder="Все направления" defaultValue={options.get('direction') ?? ''} /></label>
-      <div className="actions"><a className="control-link" href={'#archive?tab=' + tab}>Сбросить</a><button className="primary">Найти</button></div>
-    </form>
-    <section className="registry documents-register">
+  return <section className="registry documents-register">
       <header><h2>{tab === 'departures' ? 'Найденные вывозы' : tab === 'containers' ? 'Найденные ёмкости' : 'Найденные документы'}</h2>
         {count !== undefined && <small role="status">Показано: {count}</small>}</header>
       {error ? <p className="notice error" role="alert">{error}</p> : !data ? <p className="registry-empty" role="status">Поиск в архиве…</p> :
@@ -86,9 +106,7 @@ function ArchiveSearch({ service, params }: { service: PostalViewService; params
           </tr>) : data.documents.map(({ departureId, version, transferredAt }) =>
             <DocumentRow key={version.id} id={departureId} version={version} transferredAt={transferredAt} returnQuery={params} />)}</tbody>
         </table></div>}
-    </section>
-    <p className="notice doc-info">Поиск работает по ШИ, номерам документов, направлению, отправлениям, таре и пломбе. Диапазон относится к плановой дате вывоза. Время передачи показано по Москве.</p>
-  </div>;
+  </section>;
 }
 
 function DocumentRow({ id, version, transferredAt, returnQuery, back }: { id: string; version: DocumentVersion; transferredAt?: string | undefined; returnQuery?: string | undefined; back?: string | undefined }) {
